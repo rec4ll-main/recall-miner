@@ -629,6 +629,7 @@ def _generate_via_openai(messages: list, max_tokens: int, temperature, should_ab
                 raw = leftover + _recv_exact(sock, need - len(leftover), should_abort, deadline, poll_seconds)
         observe(trace, 'update', body_complete=True, stage='http_status')
         if status != 200:
+            report['http_status'] = status   # the caller's retry rule reads it (5xx: one retry)
             if CHUTES_CONFIG.enabled:
                 if 400 <= status < 600 and status != 408:
                     # Complete 4xx or 5xx response: the provider refused the request or failed
@@ -755,14 +756,15 @@ class _RetryBudget:
         time.sleep(pause)
         return True
 
-    def post(self, exc) -> bool:
-        """True when one new attempt may follow a post-dispatch failure."""
+    def post(self, exc, kind="post_dispatch") -> bool:
+        """True when one new attempt may follow a post-dispatch failure (a stalled or dropped
+        attempt, or a complete provider 5xx). At most one per request, whatever the kind."""
         if self.post_dispatch >= 1 or self._aborted():
             return False
         if not _deadline_remaining(self.deadline) >= RETRY_POST_DISPATCH_MIN_SECONDS:
             return False
         self.post_dispatch += 1
-        self._log("post_dispatch", exc)
+        self._log(kind, exc)
         return True
 
 
@@ -781,6 +783,22 @@ def _post_dispatch_failure(exc, report) -> bool:
             and isinstance(exc, (TimeoutError, GenerationCanceled, HostedProviderError))
             and not isinstance(exc, DeadlineExhaustedBeforeDispatch)
             and isinstance(cause, (OSError, GenerationCanceled)))
+
+
+# A complete provider 5xx (server failure) is terminal and recorded as provider_rejected, so
+# nothing stays pending: one new attempt may follow under key + ":r1" while
+# RETRY_POST_DISPATCH_MIN_SECONDS remain. Gateway errors from the provider (mostly 502) come back
+# in well under a second, so the retry normally has most of the request's budget. 4xx (including
+# 429) is never retried.
+RETRY_PROVIDER_STATUSES = (500, 502, 503, 504)
+
+
+def _provider_server_error(exc, report) -> bool:
+    # Hosted Chutes generation only: a local generation backend is never retried here.
+    return (CHUTES_CONFIG.enabled and bool(report.get("sent")) and report.get("released") is True
+            and not report.get("terminal_write")
+            and report.get("http_status") in RETRY_PROVIDER_STATUSES
+            and isinstance(exc, HostedProviderError))
 
 
 def generate_with_retries(messages: list, max_tokens: int, temperature, *, budget: _RetryBudget,
@@ -813,6 +831,13 @@ def generate_with_retries(messages: list, max_tokens: int, temperature, *, budge
                         and budget.post(exc)):
                     dispatched_failure, key = exc, retry_key
                     exempt = {"exempt_attempt": report["attempt"]}
+                    continue
+            if _provider_server_error(exc, report) and dispatched_failure is None:
+                # Terminal on the ledger: no exemption needed, the retry is admitted normally.
+                retry_key = None if key is None else key + RETRY_KEY_SUFFIX
+                if (retry_key is not None and _REQUEST_KEY_RE.fullmatch(retry_key)
+                        and budget.post(exc, kind="provider_5xx")):
+                    dispatched_failure, key, exempt = exc, retry_key, {}
                     continue
             if dispatched_failure is not None and "attempt" not in report:
                 # The retry was refused before any reservation (slots, holds, key conflict,

@@ -106,8 +106,10 @@ class ProviderHTTPFailure(unittest.TestCase):
                     code, body = self.generate("k%d-%d" % (status, i))
                     self.assertGreaterEqual(code, 500)
                     self.assertNotIn("no instances available", str(body))   # provider body never echoed
-                self.assertEqual(self.provider.calls, 5)                    # one call each, no retries
-                self.assertEqual(self.rows(), [("complete", "provider_rejected", status)] * 5)
+                # Each request gets one retry under key + ":r1" (provider 5xx retry): two
+                # calls per request, both terminal provider_rejected, nothing left pending.
+                self.assertEqual(self.provider.calls, 10)
+                self.assertEqual(self.rows(), [("complete", "provider_rejected", status)] * 10)
                 self.assertEqual(s.generation_readiness(), (True, ""))
                 self.doCleanups()
 

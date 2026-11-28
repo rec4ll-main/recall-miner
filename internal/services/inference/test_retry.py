@@ -54,6 +54,11 @@ class Provider:
                     return
                 if kind == "drop":
                     return
+                if kind.isdigit():   # a complete provider error response, e.g. "502"
+                    body = b'{"error": "synthetic"}'
+                    self.connection.sendall(b"HTTP/1.1 " + kind.encode() + b" Synthetic\r\nContent-Length: "
+                                            + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+                    return
                 self.connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(OUTPUT)).encode()
                                         + b"\r\nConnection: close\r\n\r\n" + OUTPUT)
 
@@ -295,6 +300,57 @@ class Retry(unittest.TestCase):
         with patch.object(s, "GEN_ATTEMPT_TIMEOUT", None):
             self.assertTrue(s.generation_readiness()[0])
 
+    # A complete provider 5xx is terminal (provider_rejected): one retry under key + ":r1".
+
+    def test_502_then_success_uses_new_key(self):
+        self.reopen(5, ["502", "ok"])
+        self.no_attempt_timeout_expected()
+        (status, body), retries = self.handle(self.request())
+        self.assertEqual(status, 200, body)
+        self.assertEqual(retries, [("provider_5xx", 1, "HostedProviderError")])
+        self.assertEqual([r[:3] for r in self.rows()], [("complete", "k1", 1), ("complete", "k1:r1", 1)])
+        self.assertEqual(len(self.provider.bodies), 2)
+        self.assertEqual(self.provider.bodies[0], self.provider.bodies[1])
+
+    def test_503_and_504_are_retried(self):
+        for code in ("503", "504", "500"):
+            self.reopen(5, [code, "ok"])
+            self.no_attempt_timeout_expected()
+            (status, body), retries = self.handle(self.request())
+            self.assertEqual(status, 200, (code, body))
+            self.assertEqual(retries, [("provider_5xx", 1, "HostedProviderError")])
+
+    def test_two_502s_retried_once_only(self):
+        self.reopen(5, ["502", "502", "ok"])
+        self.no_attempt_timeout_expected()
+        (status, body), retries = self.handle(self.request())
+        self.assertNotEqual(status, 200)
+        self.assertEqual(retries, [("provider_5xx", 1, "HostedProviderError")])
+        self.assertEqual(len(self.provider.bodies), 2)
+
+    def test_502_without_15s_left_is_not_retried(self):
+        self.reopen(5, ["502", "ok"])
+        self.no_attempt_timeout_expected()
+        (status, body), retries = self.handle(self.request(deadline_ms=10000))
+        self.assertNotEqual(status, 200)
+        self.assertEqual(retries, [])
+        self.assertEqual(len(self.provider.bodies), 1)
+
+    def test_4xx_and_429_are_never_retried(self):
+        for code in ("400", "429", "408"):
+            self.reopen(5, [code, "ok"])
+            self.no_attempt_timeout_expected()
+            (status, body), retries = self.handle(self.request())
+            self.assertNotEqual(status, 200, code)
+            self.assertEqual(retries, [], code)
+            self.assertEqual(len(self.provider.bodies), 1, code)
+
+    def test_timeout_then_502_gets_no_second_retry(self):
+        self.reopen(5, ["hang", "502", "ok"])
+        (status, body), retries = self.handle(self.request(deadline_ms=30000))
+        self.assertNotEqual(status, 200)
+        self.assertEqual(retries, [("post_dispatch", 1, "TimeoutError")])
+        self.assertEqual(len(self.provider.bodies), 2)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
