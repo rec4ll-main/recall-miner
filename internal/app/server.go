@@ -34,6 +34,7 @@ type server struct {
 	tlsConfig  *tls.Config // non-nil only when TLS_ENABLED
 	spkiPin    string
 	limits     overloadControls
+	holdUntil  time.Time // end of the startup hold (startup_hold.go); zero = no hold
 }
 
 // overloadControls are the in-process limiters (SECURITY_BACKLOG "Rate Limiting").
@@ -114,18 +115,18 @@ func (s *server) routes() http.Handler {
 	mux.Handle("GET /services", s.validatorAuth(http.HandlerFunc(s.handlers.Services)))
 	// Per-route overload controls sit inside validatorAuth, so they only ever act on
 	// authenticated traffic and answer 503 + Retry-After (availability, not content).
-	mux.Handle("POST /db/create", s.validatorAuth(ratelimit.KeyLimit(s.limits.dbCreate, verifiedHotkey, http.HandlerFunc(s.handlers.DBCreate))))
-	mux.Handle("DELETE /db/{db_id}", s.validatorAuth(http.HandlerFunc(s.handlers.DBDelete)))
-	mux.Handle("GET /db/{db_id}", s.validatorAuth(http.HandlerFunc(s.handlers.DBInfo)))
-	mux.Handle("POST /db/{db_id}/restore", s.validatorAuth(s.capped(s.limits.store, s.handlers.DBRestore)))
-	mux.Handle("POST /db/{db_id}/store", s.validatorAuth(s.capped(s.limits.store, s.handlers.DBStore)))
-	mux.Handle("DELETE /db/{db_id}/embed/{embed_id}", s.validatorAuth(http.HandlerFunc(s.handlers.DBDeleteEmbed)))
-	mux.Handle("POST /db/{db_id}/retention-proof", s.validatorAuth(s.capped(s.limits.query, s.handlers.DBRetentionProof)))
-	mux.Handle("POST /db/{db_id}/query", s.validatorAuth(s.capped(s.limits.query, s.handlers.DBQuery)))
-	mux.Handle("POST /embed_text", s.validatorAuth(s.capped(s.limits.embed, s.handlers.EmbedText)))
-	mux.Handle("POST /embed_text/batch", s.validatorAuth(s.capped(s.limits.embed, s.handlers.EmbedBatch)))
-	mux.Handle("POST /rerank", s.validatorAuth(s.capped(s.limits.rerank, s.handlers.Rerank)))
-	mux.Handle("POST /generate", s.validatorAuth(s.capped(s.limits.generate, s.handlers.Generate)))
+	mux.Handle("POST /db/create", s.validatorAuth(s.holdAtStartup("db", ratelimit.KeyLimit(s.limits.dbCreate, verifiedHotkey, http.HandlerFunc(s.handlers.DBCreate)))))
+	mux.Handle("DELETE /db/{db_id}", s.validatorAuth(s.holdAtStartup("db", http.HandlerFunc(s.handlers.DBDelete))))
+	mux.Handle("GET /db/{db_id}", s.validatorAuth(s.holdAtStartup("db", http.HandlerFunc(s.handlers.DBInfo))))
+	mux.Handle("POST /db/{db_id}/restore", s.validatorAuth(s.holdAtStartup("db", s.capped(s.limits.store, s.handlers.DBRestore))))
+	mux.Handle("POST /db/{db_id}/store", s.validatorAuth(s.holdAtStartup("db", s.capped(s.limits.store, s.handlers.DBStore))))
+	mux.Handle("DELETE /db/{db_id}/embed/{embed_id}", s.validatorAuth(s.holdAtStartup("db", http.HandlerFunc(s.handlers.DBDeleteEmbed))))
+	mux.Handle("POST /db/{db_id}/retention-proof", s.validatorAuth(s.holdAtStartup("db", s.capped(s.limits.query, s.handlers.DBRetentionProof))))
+	mux.Handle("POST /db/{db_id}/query", s.validatorAuth(s.holdAtStartup("db", s.capped(s.limits.query, s.handlers.DBQuery))))
+	mux.Handle("POST /embed_text", s.validatorAuth(s.holdAtStartup("embedding", s.capped(s.limits.embed, s.handlers.EmbedText))))
+	mux.Handle("POST /embed_text/batch", s.validatorAuth(s.holdAtStartup("embedding", s.capped(s.limits.embed, s.handlers.EmbedBatch))))
+	mux.Handle("POST /rerank", s.validatorAuth(s.holdAtStartup("rerank", s.capped(s.limits.rerank, s.handlers.Rerank))))
+	mux.Handle("POST /generate", s.validatorAuth(s.holdAtStartup("generate", s.capped(s.limits.generate, s.handlers.Generate))))
 
 	mux.Handle("POST /internal/services/register", s.internalAuth(http.HandlerFunc(s.handlers.RegisterService)))
 	mux.Handle("POST /internal/services/heartbeat", s.internalAuth(http.HandlerFunc(s.handlers.ServiceHeartbeat)))

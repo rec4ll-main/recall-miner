@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"recall-miner/internal/auth"
 	"recall-miner/internal/config"
@@ -43,6 +44,7 @@ func New(_ context.Context) (*server, error) {
 
 	keypair, err := auth.KeyringFromSecret(cfg.HotkeySecret, cfg.SS58Format)
 	app := newServer(cfg, logger)
+	app.holdUntil = time.Now().Add(startupHoldWindow) // startup_hold.go
 	if err == nil {
 		if app.cfg.MinerHotkey == "" {
 			app.cfg.MinerHotkey = keypair.Address

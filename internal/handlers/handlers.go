@@ -86,6 +86,29 @@ func (h *Handlers) AvailableCapabilities() []string {
 	return caps
 }
 
+// CapabilityReady reports whether a request needing capability can be routed
+// now. The startup hold (app/startup_hold.go) waits on it. generate counts as
+// ready when generation is off: that request is refused for another reason.
+func (h *Handlers) CapabilityReady(capability string) bool {
+	switch capability {
+	case "generate":
+		if !h.cfg.GenerationEnabled {
+			return true
+		}
+		_, ok := h.chutesGenerationReady()
+		return ok
+	case "db":
+		for _, candidate := range h.registry.ByCapability("db") {
+			if registry.IsDBHTTPService(candidate) {
+				return true
+			}
+		}
+		return false
+	default:
+		return h.hasHealthyCapability(capability, time.Now())
+	}
+}
+
 func (h *Handlers) hasHealthyCapability(capability string, now time.Time) bool {
 	_ = now
 	return len(h.registry.ByCapabilityHealthy(capability)) > 0
