@@ -9,7 +9,7 @@ subject line `SECURITY`.
 Include what you can of:
 
 - the release or commit you tested and the affected component (the miner,
-  `db-service`, `model-proxy`, the inference or Chutes sidecar, a Compose file or
+  `db-service`, `model-proxy`, the inference or generation sidecar, a Compose file or
   a setup guide);
 - what an attacker needs, what they gain, and the steps that show it;
 - whether the issue is already known to anyone else.

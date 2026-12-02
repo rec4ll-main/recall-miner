@@ -1,4 +1,7 @@
-"""Optional Chutes request/response contract; no discovery, retries or logging."""
+"""Hosted generation request/response contract for the approved providers (Chutes, Engy).
+
+No discovery, retries or logging. Each provider has a fixed endpoint: an operator chooses a
+provider by name, never a URL."""
 from dataclasses import dataclass, field
 import math
 import os
@@ -56,16 +59,97 @@ def secret_file_facts(path):
             "size_ok": st.st_size <= SECRET_MAX_BYTES}
 
 
+# The approved hosted providers and their fixed OpenAI-compatible endpoints.
+APPROVED_ENDPOINTS = {"chutes": "https://llm.chutes.ai/v1", "engy": "https://api.engy.ai/v1"}
+PROVIDER_LABELS = {"chutes": "Chutes", "engy": "Engy"}
+DEFAULT_PROVIDER = "chutes"
+DEFAULT_CHUTES_MODEL = "Qwen/Qwen3.8-27B-TEE"
+DEFAULT_ENGY_MODEL = "qwen3.8-27b"
+# Engy model ids are single names; the miner advertises them as "engy/<id>".
+_ENGY_MODEL_RE = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+
+
+def generation_providers(env):
+    """(providers, ignored) from GENERATION_PROVIDERS, an ordered comma-separated list such as
+    "engy,chutes". providers: the approved names in order (case-insensitive, trimmed, duplicates
+    dropped); the first serves requests, the next one takes a request the first cannot answer.
+    ignored: entries that are not approved providers (each shortened to 32 characters). An empty
+    list means chutes."""
+    providers, ignored = [], []
+    for part in (env.get("GENERATION_PROVIDERS") or "").split(","):
+        name = part.strip().lower()
+        if not name:
+            continue
+        if name not in APPROVED_ENDPOINTS:
+            if name[:32] not in ignored:
+                ignored.append(name[:32])
+        elif name not in providers:
+            providers.append(name)
+    if not providers and not ignored:
+        providers = [DEFAULT_PROVIDER]
+    return providers, ignored
+
+
+def generation_provider(env):
+    """The primary provider: the first approved entry of GENERATION_PROVIDERS (default chutes),
+    or None when the list names no approved provider."""
+    providers, _ = generation_providers(env)
+    return providers[0] if providers else None
+
+
+def engy_model(env):
+    """The Engy model id from ENGY_MODEL (default qwen3.8-27b)."""
+    return (env.get("ENGY_MODEL") or "").strip() or DEFAULT_ENGY_MODEL
+
+
+def advertised_model(provider, env):
+    """The model id the miner advertises for this provider: CHUTES_MODEL for Chutes,
+    engy/<ENGY_MODEL> for Engy (an honest name, never the Chutes model)."""
+    if provider == "engy":
+        return "engy/" + engy_model(env)
+    return env.get("CHUTES_MODEL", DEFAULT_CHUTES_MODEL)
+
+
 @dataclass(frozen=True)
 class ChutesConfig:
+    """One hosted provider's settings. The name is historical: it serves every approved
+    provider (HostedConfig is the same class)."""
     enabled: bool = False
     model: str = ""
     api_key: str = field(default="", repr=False)
     schema_mode: str = "none"
     base_url: str = "https://llm.chutes.ai/v1"
+    provider: str = "chutes"
+    # Model id sent to and returned by the provider when it differs from the advertised one
+    # (Engy: "qwen3.8-27b" for the advertised "engy/qwen3.8-27b"). Empty: the advertised id.
+    upstream_model: str = ""
+
+    @property
+    def request_model(self):
+        return self.upstream_model or self.model
 
     @classmethod
-    def from_env(cls, env):
+    def from_env(cls, env, provider=None):
+        """Settings for `provider` (default: the first entry of GENERATION_PROVIDERS, else chutes).
+
+        The credential is read only when GEN_CHUTES_ENABLED=true (the hosted sidecar), from
+        that provider's key file: CHUTES_API_KEY_FILE or ENGY_API_KEY_FILE."""
+        enabled = env.get("GEN_CHUTES_ENABLED", "").lower() == "true"
+        name = provider if provider is not None else generation_provider(env)
+        if name not in APPROVED_ENDPOINTS:
+            raise HostedProviderError("unapproved hosted provider")
+        if name == "engy":
+            upstream = engy_model(env)
+            if not _ENGY_MODEL_RE.fullmatch(upstream):
+                raise HostedProviderError("invalid Engy model id")
+            key = ""
+            if enabled and env.get("ENGY_API_KEY_FILE"):
+                try:
+                    key = read_secret_file(env["ENGY_API_KEY_FILE"])
+                except Exception:
+                    raise HostedProviderError("Engy credential file unavailable") from None
+            return cls(enabled, advertised_model("engy", env), key, "none",
+                       APPROVED_ENDPOINTS["engy"], "engy", upstream)
         enabled=env.get("GEN_CHUTES_ENABLED", "").lower() == "true"
         key=env.get("CHUTES_API_KEY", "")
         if enabled and env.get("CHUTES_API_KEY_FILE"):
@@ -75,7 +159,7 @@ class ChutesConfig:
             except Exception:
                 raise HostedProviderError("Chutes credential file unavailable") from None
         return cls(enabled,
-                   env.get("CHUTES_MODEL", "Qwen/Qwen3.8-27B-TEE"), key,
+                   env.get("CHUTES_MODEL", DEFAULT_CHUTES_MODEL), key,
                    env.get("CHUTES_SCHEMA_MODE", "none"))
 
     def request(self, messages, max_tokens, temperature, *, response_schema=None,
@@ -87,7 +171,7 @@ class ChutesConfig:
             raise HostedProviderError("explicit concrete hosted model ID required")
         if not self.api_key or any(c.isspace() for c in self.api_key):
             raise HostedProviderError("hosted credential missing or invalid")
-        if self.base_url != "https://llm.chutes.ai/v1":
+        if APPROVED_ENDPOINTS.get(self.provider) != self.base_url:
             raise HostedProviderError("unapproved hosted endpoint")
         if self.schema_mode not in ("none", "json_schema"):
             raise HostedProviderError("unsupported hosted schema capability")
@@ -110,7 +194,7 @@ class ChutesConfig:
         temp = 0.0 if temperature is None else temperature
         if isinstance(temp, bool) or not isinstance(temp, (int, float)) or not math.isfinite(temp) or not 0 <= temp <= 2:
             raise HostedProviderError("invalid hosted temperature")
-        payload = {"model": self.model, "messages": normalized,
+        payload = {"model": self.request_model, "messages": normalized,
                    "temperature": temp, "stream": False}
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
@@ -120,6 +204,9 @@ class ChutesConfig:
             payload["response_format"] = {"type": "json_schema", "json_schema": {
                 "name": "recall_response", "strict": True, "schema": response_schema}}
         return payload, {"Authorization": "Bearer " + self.api_key}
+
+
+HostedConfig = ChutesConfig
 
 
 # Finish reasons accepted as proof that generation ended: "stop" is the pinned

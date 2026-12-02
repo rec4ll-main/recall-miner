@@ -121,7 +121,7 @@ func FromEnv() Config {
 		HTTPTimeout:                time.Duration(EnvInt("HTTP_TIMEOUT_SECONDS", 120)) * time.Second,
 		GenerationEnabled:          EnvBool("GENERATION_ENABLED", false),
 		GenerationBackendName:      Env("CHUTES_BACKEND_NAME", "chutes"),
-		GenerationModel:            Env("CHUTES_MODEL", "Qwen/Qwen3.8-27B-TEE"),
+		GenerationModel:            AdvertisedGenerationModel(os.Getenv("GENERATION_PROVIDERS"), Env("CHUTES_MODEL", DefaultChutesModel), os.Getenv("ENGY_MODEL")),
 		GenerationBackendTimeout:   time.Duration(EnvInt("GENERATION_BACKEND_TIMEOUT_SECONDS", 58)) * time.Second,
 		GenerationSidecarMargin:    time.Duration(EnvInt("GENERATION_SIDECAR_DEADLINE_MARGIN_MS", 2000)) * time.Millisecond,
 		ValidatorAllowlistDevEmpty: EnvBool("VALIDATOR_ALLOWLIST_DEV_EMPTY", false),

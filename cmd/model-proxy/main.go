@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	minerconfig "recall-miner/internal/config"
 	"recall-miner/internal/httpx"
 
 	"github.com/denisbrodbeck/machineid"
@@ -144,12 +145,30 @@ func configFromEnv() config {
 		MinerAPIURL:          strings.TrimRight(env("MINER_API_URL", "http://miner-api:8001"), "/"),
 		MinerTLSCAFile:       env("MINER_TLS_CA_FILE", ""),
 		Capabilities:         splitList(env("CAPABILITIES", "")),
-		Models:               splitList(env("MODELS", "")),
+		Models:               advertisedModels(),
 		Metadata:             metadata,
 		RegisterOnStart:      envBool("REGISTER_ON_START", true),
 		RegistrationInterval: time.Duration(envInt("REGISTRATION_INTERVAL_SECONDS", 1)) * time.Second,
 		MachineID:            machineID,
 	}
+}
+
+// advertisedModels is MODELS, except for the generation proxy when Engy is the first provider in
+// GENERATION_PROVIDERS:
+// then engy/<ENGY_MODEL>, the id the miner and the sidecar use for Engy (see
+// config.AdvertisedGenerationModel), so all three agree. Chutes keeps MODELS (CHUTES_MODEL).
+func advertisedModels() []string {
+	if provider, ok := minerconfig.GenerationProvider(env("GENERATION_PROVIDERS", "")); ok && provider == minerconfig.ProviderEngy {
+		for _, c := range splitList(env("CAPABILITIES", "")) {
+			if c == "generate" {
+				if m := minerconfig.AdvertisedGenerationModel(provider, env("MODELS", ""), env("ENGY_MODEL", "")); m != "" {
+					return []string{m}
+				}
+				return nil
+			}
+		}
+	}
+	return splitList(env("MODELS", ""))
 }
 
 func getMachineID() string {

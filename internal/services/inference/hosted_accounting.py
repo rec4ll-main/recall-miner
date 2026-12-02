@@ -260,8 +260,12 @@ class HostedLedger:
 
     @classmethod
     def open_existing(cls, path, expected_id, *, max_outstanding=1, recovery_policy="legacy",
-                      unknown_age_out_seconds=None, max_concurrent=1):
-        """Strict service-side open: never creates, never accepts another ledger."""
+                      unknown_age_out_seconds=None, max_concurrent=1, max_carried_unknown=None):
+        """Strict service-side open: never creates, never accepts another ledger.
+
+        max_carried_unknown (recovery policies only): this ledger's limit on carried unknown
+        outcomes; None uses MAX_CARRIED_UNKNOWN. Each hosted provider has its own ledger, so a
+        provider whose calls cost little can carry more stalled calls than Chutes does."""
         if not path or path == ':memory:':
             raise HostedAdmissionBlocked('durable hosted accounting required')
         if not expected_id:
@@ -297,8 +301,13 @@ class HostedLedger:
             raise HostedAdmissionBlocked('invalid hosted concurrent-attempt bound')
         if recovery_policy == 'legacy' and max_concurrent != 1:
             raise HostedAdmissionBlocked('concurrent hosted attempts require a recovery policy')
+        if max_carried_unknown is not None and (
+                isinstance(max_carried_unknown, bool) or not isinstance(max_carried_unknown, int)
+                or not 1 <= max_carried_unknown <= MAX_CONCURRENT_LIMIT or recovery_policy == 'legacy'):
+            raise HostedAdmissionBlocked('invalid hosted carried-unknown bound')
         ledger.recovery_policy = recovery_policy
         ledger.unknown_age_out_seconds = unknown_age_out_seconds
+        ledger.max_carried_unknown = max_carried_unknown
         ledger._init_slots(max_concurrent)
         ledger.max_outstanding = max_outstanding
         ledger._pin = (st.st_dev, st.st_ino)
@@ -576,6 +585,11 @@ class HostedLedger:
                      "REFERENCES hosted_attempts(id), phase TEXT NOT NULL CHECK(phase IN "
                      "('reserved','dispatched','unknown','terminal')))")
 
+    def _carried_limit(self):
+        """This ledger's carried-unknown limit (MAX_CARRIED_UNKNOWN unless set at open)."""
+        limit = getattr(self, 'max_carried_unknown', None)
+        return MAX_CARRIED_UNKNOWN if limit is None else limit
+
     def available(self, *, in_flight=()):
         """No unresolved hold. in_flight: attempts the caller's own running requests still own."""
         self._readiness.deadline = time.monotonic() + self.READINESS_CHECK_WAIT_SECONDS
@@ -600,7 +614,7 @@ class HostedLedger:
                 # recovery policy the ledger's own slot owners are this process's running requests.
                 if self._recovery():
                     owned = self._owned_attempts()
-                    return sum(1 for row in pending if row[0] not in owned) <= MAX_CARRIED_UNKNOWN
+                    return sum(1 for row in pending if row[0] not in owned) <= self._carried_limit()
                 unresolved = sum(1 for row in pending if row[0] not in in_flight)
                 return unresolved < self.max_outstanding
         except HostedAdmissionBlocked:
@@ -690,7 +704,7 @@ class HostedLedger:
                                  "(SELECT id FROM hosted_attempts WHERE state='pending')" + others, keep)
                 # Recovery: admit while at most MAX_CARRIED_UNKNOWN unowned rows count (a free slot
                 # is already held). With one slot this is the earlier "carried + 1 > 3" refusal.
-                if outstanding + 1 > (MAX_CARRIED_UNKNOWN + 1 if self._recovery() else self.max_outstanding):
+                if outstanding + 1 > (self._carried_limit() + 1 if self._recovery() else self.max_outstanding):
                     raise HostedAdmissionBlocked('hosted completion unresolved; no new dispatch')
                 attempt = str(uuid.uuid4())
                 rowid = conn.execute("INSERT INTO hosted_attempts(id,state) VALUES (?, 'pending')", (attempt,)).lastrowid

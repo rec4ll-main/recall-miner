@@ -76,8 +76,12 @@ services:
       - MINER_EXTERNAL_IP=${MINER_EXTERNAL_IP:-}
       - GENERATION_ENABLED=${GENERATION_ENABLED:-true}
       - GENERATION_BACKEND_TIMEOUT_SECONDS=${GENERATION_BACKEND_TIMEOUT_SECONDS:-58}
-      # Must equal the chutes-genproxy MODELS (profile: chutes); omitted when unset.
+      # Generation provider and model (profile: generation); each omitted when unset. The miner
+      # advertises the first provider in GENERATION_PROVIDERS: CHUTES_MODEL for Chutes,
+      # engy/<ENGY_MODEL> for Engy, like the sidecar.
       - CHUTES_MODEL
+      - GENERATION_PROVIDERS
+      - ENGY_MODEL
       - HEARTBEAT_INTERVAL_SECONDS=${MINER_HEARTBEAT_INTERVAL_SECONDS:-30}
       - HTTP_TIMEOUT_SECONDS=${MINER_HTTP_TIMEOUT_SECONDS:-120}
       - TLS_ENABLED=${TLS_ENABLED:-false}
@@ -218,14 +222,17 @@ services:
       - miner-certs:/var/lib/recall-miner/certs:ro
     restart: unless-stopped
 
-  # Chutes generation (opt-in): docker compose --profile chutes up -d
-  # See docs/GENERATION_CHUTES.md. Without the profile neither service exists.
+  # Hosted generation, Chutes or Engy (opt-in): docker compose --profile generation up -d
+  # See docs/GENERATION.md. Without the profile neither service exists.
   # Profile-only variables cannot use ${VAR:?}: Compose interpolates every service,
-  # so that would break the default stack. An unset key/state dir resolves to a
-  # path that does not exist (create_host_path: false, so the container never
-  # starts); an unset model or ledger id refuses generation at runtime.
+  # so that would break the default stack. An unset key dir mounts the empty
+  # deploy/no-key directory: only the providers in use need a key, and the primary's
+  # missing key stops the sidecar at startup. A key dir that is set must exist
+  # (create_host_path: false). An unset model or ledger id refuses generation at runtime.
+  # Profile `generation`, or its earlier name `chutes`. The service names stay chutes-*
+  # so existing installs keep their ledger volume and routing.
   chutes-generation:
-    profiles: ["chutes"]
+    profiles: ["generation", "chutes"]
     build:
       context: .
       dockerfile: Dockerfile.inference-service
@@ -238,18 +245,39 @@ services:
       LISTEN_ADDR: ":19201"
       GENERATION_CONNECTOR: chutes
       GEN_CHUTES_ENABLED: "true"
+      # Providers in order, comma-separated: the first serves requests, the next takes a request
+      # the first cannot answer (docs/GENERATION.md). Default chutes; for example engy,chutes.
+      GENERATION_PROVIDERS: ${GENERATION_PROVIDERS:-chutes}
       CHUTES_MODEL: ${CHUTES_MODEL:-}
-      # The key is only ever read from this file; never set CHUTES_API_KEY.
+      ENGY_MODEL: ${ENGY_MODEL:-}
+      # Advanced: seconds before a stalled attempt is retried (empty: 25, or 12 with a second provider).
+      GEN_ATTEMPT_TIMEOUT_SECONDS: ${GEN_ATTEMPT_TIMEOUT_SECONDS:-}
+      # Keys are only ever read from these files; never set CHUTES_API_KEY.
       CHUTES_API_KEY_FILE: /run/chutes/api-key
+      ENGY_API_KEY_FILE: /run/engy/api-key
+      # One ledger per provider in the state directory. The Chutes file keeps its earlier name.
       CHUTES_LEDGER_PATH: /state/hosted.sqlite
       CHUTES_LEDGER_ID: ${CHUTES_LEDGER_ID:-}
-      # How many generation requests this miner sends to Chutes at once (1-16); match your Chutes plan.
+      ENGY_LEDGER_PATH: /state/engy-hosted.sqlite
+      ENGY_LEDGER_ID: ${ENGY_LEDGER_ID:-}
+      # How many generation requests this miner sends to its provider at once (1-16), for
+      # either provider; match your provider plan.
+      GENERATION_MAX_CONCURRENT: ${GENERATION_MAX_CONCURRENT:-}
+      # Earlier name, read only when GENERATION_MAX_CONCURRENT is empty.
       CHUTES_MAX_CONCURRENT: ${CHUTES_MAX_CONCURRENT:-4}
       PYTHONDONTWRITEBYTECODE: "1"
     volumes:
+      # Key directories (file api-key). An unset one mounts the empty deploy/no-key directory,
+      # so only the providers you use need a key; a set path must exist.
       - type: bind
-        source: ${CHUTES_KEY_DIR:-/nonexistent/CHUTES_KEY_DIR-unset}
+        source: ${CHUTES_KEY_DIR:-./deploy/no-key}
         target: /run/chutes
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${ENGY_KEY_DIR:-./deploy/no-key}
+        target: /run/engy
         read_only: true
         bind:
           create_host_path: false
@@ -265,7 +293,7 @@ services:
     restart: unless-stopped
 
   chutes-genproxy:
-    profiles: ["chutes"]
+    profiles: ["generation", "chutes"]
     build:
       context: .
       dockerfile: Dockerfile
@@ -291,7 +319,10 @@ services:
       MINER_TLS_CA_FILE: ${MINER_TLS_CA_FILE:-}
       INTERNAL_API_KEY: ${MINER_INTERNAL_API_KEY:?MINER_INTERNAL_API_KEY is required}
       CAPABILITIES: generate
+      # Chutes first: CHUTES_MODEL. Engy first in GENERATION_PROVIDERS: engy/<ENGY_MODEL>.
       MODELS: ${CHUTES_MODEL:-}
+      GENERATION_PROVIDERS: ${GENERATION_PROVIDERS:-chutes}
+      ENGY_MODEL: ${ENGY_MODEL:-}
       METADATA: '{"generation_connector":"chutes"}'
       REGISTER_ON_START: "true"
       REGISTRATION_INTERVAL_SECONDS: ${SIDECAR_REGISTRATION_INTERVAL_SECONDS:-10}

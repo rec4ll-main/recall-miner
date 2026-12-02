@@ -14,7 +14,7 @@ For configuration details, see the [environment reference](docs/ENVIRONMENT.md).
 3. [Get the code](#3-get-the-code)
 4. [Configure .env](#4-configure-env)
 5. [TLS and the public endpoint](#5-tls-and-the-public-endpoint)
-6. [Optional: generation with Chutes](#6-optional-generation-with-chutes)
+6. [Optional: hosted generation](#6-optional-hosted-generation)
 7. [Start](#7-start)
 8. [Verify](#8-verify)
 9. [How scoring works](#9-how-scoring-works)
@@ -39,15 +39,15 @@ host :6001 --> miner (Go, :8001, native TLS)       the only published port
   +------------------+--------+---------+------------------+
   |                  |                  |                  |
 miner-db-service  cpu-model-proxy    model-proxy        chutes-genproxy
-  |                  |               (GPU profile)      (profile chutes)
+  |                  |               (GPU profile)  (profile generation)
 qdrant           miner-inference-      |                  |
-(vector DB)      service (CPU)       vllm (GPU)         chutes-generation --> llm.chutes.ai
+(vector DB)      service (CPU)       vllm (GPU)         chutes-generation --> Chutes or Engy
                  embedding, rerank   embedding          generate
 ```
 
 - `miner` is the only service with a host port. It signs its registration and heartbeats with your hotkey and serves the prober's signed requests.
 - Each sidecar registers its capability with the miner. The miner advertises a capability only while a healthy sidecar serves it.
-- Qdrant, the inference service, vLLM and the Chutes sidecar are reachable only on the Compose network.
+- Qdrant, the inference service, vLLM and the generation sidecar are reachable only on the Compose network.
 
 ### What is probed and scored
 
@@ -58,7 +58,7 @@ The Recall API sends test requests, called probes, to check the capabilities eac
 | T1 vector DB | `db` | Qdrant through `miner-db-service` | Stores and queries vectors, then checks integrity and retention |
 | T2 embedding | `embedding` | CPU inference service, or vLLM on the GPU profile | Embedding quality on a fixed model |
 | T3 rerank | `rerank` | CPU inference service | Rerank quality |
-| T4 generation | `generate` | Chutes sidecar | Answers, citations, abstention and prompt-injection handling |
+| T4 generation | `generate` | Generation sidecar (Chutes or Engy) | Answers, citations, abstention and prompt-injection handling |
 
 ### Choose your capabilities
 
@@ -66,7 +66,7 @@ The Recall API sends test requests, called probes, to check the capabilities eac
 |---|---|---|---|
 | CPU | `docker-compose.yml` + `deploy/compose/cpu.yml` | `db`, `embedding`, `rerank` | A CPU server |
 | GPU | `docker-compose.yml` + `deploy/compose/gpu.yml` | `db`, `embedding` (vLLM), `rerank` (CPU) | An NVIDIA GPU and a vLLM image you pin by digest |
-| Generation, on top of either | add the Compose profile `chutes` | `generate` as well | A Chutes account and API key |
+| Generation, on top of either | add the Compose profile `generation` | `generate` as well | A Chutes or Engy account and API key |
 
 Pick CPU or GPU, then decide whether to add generation. Always run Compose with the root file plus exactly one override. The root file alone starts the GPU services and advertises overlapping capabilities. Step 4 sets this up once in `.env`, so plain `docker compose` commands do the right thing.
 
@@ -84,7 +84,7 @@ Other combinations, such as a DB-only miner, need your own Compose override and 
 
 These figures are sizing guidance, also published in [min_compute.yml](min_compute.yml). The software does not enforce a 32 GB RAM admission threshold. Measure memory use, latency and throughput with your intended models and database size, especially on a smaller host.
 
-Generation runs on Chutes, so it does not need a local GPU. Its request ledger needs persistent storage.
+Generation runs on a hosted provider (Chutes or Engy), so it does not need a local GPU. Its request ledger needs persistent storage.
 
 ### Software
 
@@ -99,7 +99,7 @@ Access to the Docker daemon is root-equivalent. Use a dedicated administrative a
 
 - **One inbound TCP port**, by default `6001` (`MINER_HOST_PORT`). It must be reachable from the internet. Open it in your cloud firewall or security group. Docker publishes ports through its own firewall rules, which can bypass ordinary `ufw` rules. Verify the effective rules and reachability; do not rely on `ufw` status alone. The stack publishes no other port.
 - **A public address.** The Recall API rejects private miner endpoints. `MINER_API_URL` must be a public `https://` address that reaches this host.
-- **Outbound HTTPS** to `rec4ll.com` (registration and heartbeats) and Hugging Face (model downloads on first start). With generation, also `llm.chutes.ai`. While building, also Docker Hub, PyPI, `download.pytorch.org` and the Go module proxy.
+- **Outbound HTTPS** to `rec4ll.com` (registration and heartbeats) and Hugging Face (model downloads on first start). With generation, also `llm.chutes.ai` (Chutes) or `api.engy.ai` (Engy), or both with failover. While building, also Docker Hub, PyPI, `download.pytorch.org` and the Go module proxy.
 
 ### Do you need a domain?
 
@@ -208,7 +208,7 @@ The key settings are:
 - `COMPOSE_FILE`: the root file plus one CPU or GPU override.
 - `API_SIGNING_HOTKEY_SS58`: the Recall API's public signing identity; it is separate from your miner hotkey and the internal service key.
 - `MINER_API_URL`: the exact public HTTPS endpoint the API will connect to.
-- `GENERATION_ENABLED=false`: keeps generation off until you configure and verify Chutes.
+- `GENERATION_ENABLED=false`: keeps generation off until you configure and verify your generation provider.
 
 Keep `ENVIRONMENT=production` and the TLS settings as shown. The [environment reference](docs/ENVIRONMENT.md) explains how each setting reaches its service.
 
@@ -240,7 +240,7 @@ See [Advanced settings](#11-advanced-settings) for tuning and [the environment r
 
 Remove `VALIDATOR_HOTKEY_SS58` and `APPLICATION_PROBER_HOTKEY_SS58` from older configurations; the miner now uses `API_SIGNING_HOTKEY_SS58`. A removed name causes a startup error if it reaches the miner process.
 
-`GEN_OPENAI_URL` is unsupported, and Chutes credentials must use a file rather than `CHUTES_API_KEY`. The proxy's `CAPABILITIES` and `MODELS` are selected by the Compose files, not by adding those names to `.env`.
+`GEN_OPENAI_URL` is unsupported, and provider credentials must use a file rather than `CHUTES_API_KEY`. The proxy's `CAPABILITIES` and `MODELS` are selected by the Compose files, not by adding those names to `.env`.
 
 ## 5. TLS and the public endpoint
 
@@ -270,15 +270,17 @@ curl -sk https://<public-host>:6001/health; echo
 
 An unsigned request from a public address returns this plain `404` on every path. It confirms that something answers over TLS; [step 8.2](#82-from-outside) verifies that it is your miner's key. Local and private-network health checks still return the miner's health response. Run uptime monitoring from the server or your private network.
 
-## 6. Optional: generation with Chutes
+## 6. Optional: hosted generation
 
-Generation runs only through the Chutes sidecar (Compose profile `chutes`). It adds two services: `chutes-generation`, which calls Chutes, and `chutes-genproxy`, which advertises `generate`. Skip this section if you are not adding generation.
+Generation runs through a hosted provider: **Chutes** or **Engy** (Compose profile `generation`; the earlier name `chutes` still works). It adds two services: `chutes-generation`, which calls your provider, and `chutes-genproxy`, which advertises `generate`. You can also set the other provider as a failover. Skip this section if you are not adding generation. The full reference is [docs/GENERATION.md](docs/GENERATION.md).
 
 ### 6.1 Account, key and model
 
-1. Create a Chutes account and an API key. Use a separate key for each miner.
-2. Use the recommended model `Qwen/Qwen3.8-27B-TEE`. To use another one, see [Advanced settings](#11-advanced-settings); model IDs must be an exact `org/name`, and aliases and pools are refused.
-3. After storing the key in step 6.2, send one small request to check it and the model's current capacity. The provider may bill this request:
+1. Choose your primary provider and create an account and an API key there. Use a separate key for each miner.
+   - **Chutes**: the recommended model is `Qwen/Qwen3.8-27B-TEE`. Model IDs must be an exact `org/name`; aliases and pools are refused.
+   - **Engy**: the recommended model is `qwen3.8-27b`. The miner advertises it as `engy/qwen3.8-27b`.
+2. For failover, also create a key with the other provider.
+3. After storing a key in step 6.2, send one small request to check it and the model's current capacity. The provider may bill this request. For Chutes:
 
    ```bash
    sed 's/^/Authorization: Bearer /' ~/chutes-key/api-key |
@@ -287,11 +289,20 @@ Generation runs only through the Chutes sidecar (Compose profile `chutes`). It a
        -d '{"model":"Qwen/Qwen3.8-27B-TEE","messages":[{"role":"user","content":"Say OK"}],"max_tokens":16}'
    ```
 
-   `200` confirms this request succeeded; it does not reserve future capacity. `429` indicates provider rate limiting or capacity pressure, `401` an authentication failure and `402` a billing failure. The sidecar does not retry an HTTP `429`.
+   For Engy:
 
-### 6.2 Key file
+   ```bash
+   sed 's/^/Authorization: Bearer /' ~/engy-key/api-key |
+     curl -sS -o /dev/null -w '%{http_code}\n' -H @- -H 'Content-Type: application/json' \
+       https://api.engy.ai/v1/chat/completions \
+       -d '{"model":"qwen3.8-27b","messages":[{"role":"user","content":"Say OK"}],"max_tokens":16}'
+   ```
 
-The sidecar reads the key from the file `api-key` in the directory `CHUTES_KEY_DIR`. Put the key there (paste it into the editor and save):
+   `200` confirms this request succeeded; it does not reserve future capacity. `429` indicates provider rate limiting or capacity pressure, `401` an authentication failure and `402` a billing failure.
+
+### 6.2 Key files
+
+The sidecar reads each provider's key from the file `api-key` in that provider's key directory: `CHUTES_KEY_DIR` for Chutes, `ENGY_KEY_DIR` for Engy. Create one for each provider you use (paste the key into the editor and save):
 
 ```bash
 mkdir -p ~/chutes-key
@@ -299,27 +310,57 @@ nano ~/chutes-key/api-key
 chmod 644 ~/chutes-key/api-key
 ```
 
-The sidecar runs as UID 1001, so the file must be readable by it, and it refuses a file that group or others can write. The sidecar keeps its request ledger in the Docker volume `chutes-state`, which Compose creates automatically.
+For Engy, use `~/engy-key` the same way. The sidecar runs as UID 1001, so the file must be readable by it, and it refuses a file that group or others can write. The sidecar keeps one request ledger per provider in the Docker volume `chutes-state`, which Compose creates automatically.
 
 ### 6.3 Add the generation settings
+
+For Chutes:
 
 ```bash
 cat >> .env <<'EOF'
 
-# Generation through Chutes
-COMPOSE_PROFILES=chutes
+# Hosted generation
+COMPOSE_PROFILES=generation
+GENERATION_PROVIDERS=chutes
 CHUTES_MODEL=Qwen/Qwen3.8-27B-TEE
 EOF
 echo "CHUTES_KEY_DIR=$HOME/chutes-key" >> .env
 ```
 
-- `COMPOSE_PROFILES=chutes` adds the two generation services to every `docker compose` command run here. It is the same as passing `--profile chutes`.
-- Compose passes this one `CHUTES_MODEL` to the miner, the sidecar and the generation proxy, so all three agree. Keep the line: without it the sidecar refuses generation ([why](docs/ENVIRONMENT.md#generation-model-chutes_model)).
+For Engy:
+
+```bash
+cat >> .env <<'EOF'
+
+# Hosted generation
+COMPOSE_PROFILES=generation
+GENERATION_PROVIDERS=engy
+ENGY_MODEL=qwen3.8-27b
+EOF
+echo "ENGY_KEY_DIR=$HOME/engy-key" >> .env
+```
+
+- `COMPOSE_PROFILES=generation` adds the two generation services to every `docker compose` command run here. It is the same as passing `--profile generation`.
+- Compose passes the provider and model settings to the miner, the sidecar and the generation proxy, so all three agree. With Chutes, keep the `CHUTES_MODEL` line: without it the sidecar refuses generation ([why](docs/ENVIRONMENT.md#generation-model-chutes_model)).
 - `GENERATION_ENABLED` stays `false` until step 7.4.
+
+### 6.4 Optional: failover
+
+To send a request to the other provider when your first one stalls, fails, rate-limits or cannot take it, list both providers in order and add the second one's model and key directory. For example, Engy first with Chutes as failover (replace the `GENERATION_PROVIDERS` line from 6.3):
+
+```bash
+sed -i 's/^GENERATION_PROVIDERS=.*/GENERATION_PROVIDERS=engy,chutes/' .env
+cat >> .env <<'EOF'
+CHUTES_MODEL=Qwen/Qwen3.8-27B-TEE
+EOF
+echo "CHUTES_KEY_DIR=$HOME/chutes-key" >> .env
+```
+
+If the second provider cannot be used (for example its key is missing), failover stays off and the first provider keeps serving; `/health/generation` shows the reason. See [failover](docs/GENERATION.md#failover).
 
 ## 7. Start
 
-Run these commands from the checkout containing `.env`. Compose reads the selected CPU or GPU override and the optional Chutes profile from that file.
+Run these commands from the checkout containing `.env`. Compose reads the selected CPU or GPU override and the optional generation profile from that file.
 
 ### 7.1 Build the images
 
@@ -381,8 +422,10 @@ except urllib.error.HTTPError as e:
 Expected:
 
 ```
-200 {"status":"ok","reason":"","connector":"chutes","model":"Qwen/Qwen3.8-27B-TEE","hosted_deadline_seconds":58.0}
+200 {"status":"ok","reason":"","connector":"chutes","provider":"chutes","model":"Qwen/Qwen3.8-27B-TEE","failover":{"enabled":false,"provider":null,"reason":""},"hosted_deadline_seconds":58.0}
 ```
+
+With Engy, `provider` is `engy` and `model` is `engy/qwen3.8-27b`. With failover, `failover.enabled` is `true`; if it is `false` with a `reason`, failover could not be used (the primary keeps serving).
 
 If you see `Connection refused`, the sidecar is still starting: wait 10 seconds and run it again. A `503` names the reason; see [Troubleshooting](#12-troubleshooting). When it is `200`:
 
@@ -538,8 +581,8 @@ For rollback, check the release's storage compatibility before rebuilding the pr
 | TLS certificate and key | volume `<project>_miner-certs` | Your registered pin | A new certificate and pin are registered at the next start; restart the stack (section 5) |
 | Miner metrics | volume `<project>_miner-data` | Local heartbeat metrics | Nothing to restore |
 | Model caches | volumes `<project>_inference-model-cache`, `<project>_vllm-cache` | Downloaded models | Downloaded again |
-| Generation ledger | volume `<project>_chutes-state` | Record of every Chutes request | Keep it on durable local storage. Never delete, edit or share it, and never restore an older copy over it ([why](docs/GENERATION_CHUTES.md#failure-behaviour-by-design)). |
-| Chutes key | `CHUTES_KEY_DIR` on the host | The API key | Create a new key at Chutes |
+| Generation ledgers | volume `<project>_chutes-state` | Record of every provider request (one file per provider) | Keep it on durable local storage. Never delete, edit or share it, and never restore an older copy over it ([why](docs/GENERATION.md#failure-behaviour-by-design)). |
+| Provider keys | `CHUTES_KEY_DIR`, `ENGY_KEY_DIR` on the host | The API keys | Create a new key at the provider |
 | Configuration | `.env` | Secrets and settings | Keep a private backup |
 
 Back up a volume with the stack stopped. This example backs up the vector databases:
@@ -563,7 +606,7 @@ Give each miner its own checkout directory, and therefore its own `.env`, and ch
 | Coldkey | its own | its own |
 | Hotkey (`MINER_HOTKEY_URI`) | its own | its own |
 | `MINER_INTERNAL_API_KEY` | its own | its own |
-| Chutes key, `CHUTES_KEY_DIR` | its own | its own |
+| Provider keys, `CHUTES_KEY_DIR`, `ENGY_KEY_DIR` | its own | its own |
 
 Clone the second checkout at the same release tag with `git clone --branch "$TAG" https://github.com/rec4ll-main/recall-miner.git ~/recall-miner-2`. Then repeat steps 4 to 8 there, and open its port. Never share volumes, ledgers, keys or hotkeys between miners. Each miner's hotkey must be registered from a different coldkey ([one hotkey per coldkey](#2-wallet-and-chain-registration)).
 
@@ -584,9 +627,10 @@ Never run `docker compose down -v` or `docker volume prune` as a restart or trou
 
 The steps above need no tuning. [docs/ENVIRONMENT.md, Advanced settings](docs/ENVIRONMENT.md#advanced-settings) lists the settings a miner may change, with defaults and the service each one reaches:
 
-- `CHUTES_MODEL`: the Chutes model used for generation. Set it in `.env` to another exact model ID and run `docker compose up -d`; Compose passes it to the miner, the sidecar and the generation proxy together.
-- `CHUTES_MAX_CONCURRENT` (default `4`, `1`-`16`): how many generation requests your miner sends to Chutes at once; match it to your Chutes plan. Set it in `.env` and run `docker compose up -d`.
-- `GENERATION_BACKEND_TIMEOUT_SECONDS` (default `58`, which fits the API's 60-second scoring window) and `GENERATE_MAX_INFLIGHT` (default `8`): the miner's generation deadline and how many generation requests it accepts at once. Raise `GENERATE_MAX_INFLIGHT` if you set `CHUTES_MAX_CONCURRENT` above `8`.
+- `CHUTES_MODEL` / `ENGY_MODEL`: the model used for generation by each provider. Set it in `.env` to another exact model ID and run `docker compose up -d`; Compose passes it to the miner, the sidecar and the generation proxy together.
+- `GENERATION_MAX_CONCURRENT` (default `4`, `1`-`16`): how many generation requests your miner sends to its provider at once, whichever provider serves; match it to your provider plan. Set it in `.env` and run `docker compose up -d`.
+- `GEN_ATTEMPT_TIMEOUT_SECONDS` (default `25`, or `12` with failover): seconds before a stalled provider attempt is retried or moved to the failover provider.
+- `GENERATION_BACKEND_TIMEOUT_SECONDS` (default `58`, which fits the API's 60-second scoring window) and `GENERATE_MAX_INFLIGHT` (default `8`): the miner's generation deadline and how many generation requests it accepts at once. Raise `GENERATE_MAX_INFLIGHT` if you set `GENERATION_MAX_CONCURRENT` above `8`.
 - Batch sizes, vLLM memory and context length, heartbeat intervals, and the miner's overload controls (`RATE_LIMIT_*`, `*_MAX_INFLIGHT`).
 
 ## 12. Troubleshooting
@@ -656,18 +700,19 @@ Inspect `docker compose logs --tail 100 chutes-generation` and `/health/generati
 | Provider `401` or `402` | Credential or billing problem; restart the sidecar after changing its key file |
 | `completed_unaccepted` | Provider response failed validation, such as a mismatched model identity |
 | Credential file unavailable | `api-key` must exist and be readable by UID/GID 1001; use step 6.2 permissions |
-| Missing bind source path | Check that `CHUTES_KEY_DIR` exists and matches `.env` |
+| Missing bind source path | Check that `CHUTES_KEY_DIR` / `ENGY_KEY_DIR` exist and match `.env` |
 | Ledger not writable | Correct permissions on the existing ledger storage; do not switch to an empty volume to bypass the error |
-| Ledger missing or identity mismatch | Check the original mount and any `CHUTES_LEDGER_ID` pin; preserve the existing ledger |
+| Ledger missing or identity mismatch | Check the original mount and any `CHUTES_LEDGER_ID` / `ENGY_LEDGER_ID` pin; preserve the existing ledger |
+| `failover.enabled` is `false` with a reason | The failover setting or the failover provider's key; the primary keeps serving ([failover](docs/GENERATION.md#failover)) |
 | `unresolved hosted attempt held` | Recent provider attempts have unknown outcomes; they stop counting against admission after five minutes |
 | Invalid model, timeout or concurrency | Correct the named setting, recreate affected services and repeat the health check |
 
-See [the Chutes reference](docs/GENERATION_CHUTES.md) for full error meanings, retry behavior and ledger inspection. Never delete or restore an older ledger to clear an error.
+See [the generation reference](docs/GENERATION.md) for full error meanings, retry behavior and ledger inspection. Never delete or restore an older ledger to clear an error.
 
 ## 13. FAQ
 
 **Can I serve a different embedding model?** Not by renaming. Each database is tied to one embedding model, and probes use `bge-small-en-v1.5`. Keep the default.
 
-**Can I use a different generation model?** Yes: set `CHUTES_MODEL` ([Advanced settings](#11-advanced-settings)).
+**Can I use a different generation model or provider?** Yes: set `GENERATION_PROVIDERS` (`chutes`, `engy`, or both in order for failover) and the model, `CHUTES_MODEL` or `ENGY_MODEL` ([Advanced settings](#11-advanced-settings), [docs/GENERATION.md](docs/GENERATION.md)).
 
 **Do I have to run all tiers?** No. The miner advertises what its healthy sidecars serve, and the API probes what is advertised. The CPU and GPU profiles here serve T1 to T3; generation adds T4.

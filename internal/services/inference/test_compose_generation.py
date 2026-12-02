@@ -110,10 +110,49 @@ class ChutesProfile(unittest.TestCase):
     state={v['target']:v for v in gen['volumes']}['/state']
     self.assertEqual((state['type'],state['source'],bool(state.get('read_only'))),('volume','chutes-state',False))
  def test_unset_key_dir_never_mounts_the_project(self):
+  # An unset key directory mounts the empty deploy/no-key directory (never the project root),
+  # read-only, so only the providers in use need a key.
   gen=self.render('chutes')['chutes-generation']
-  key={v['target']:v for v in gen['volumes']}['/run/chutes']
-  self.assertTrue(key['source'].startswith('/nonexistent/'),key['source'])
-  self.assertFalse(key.get('bind',{}).get('create_host_path',False))
+  mounts={v['target']:v for v in gen['volumes']}
+  for target in ('/run/chutes','/run/engy'):
+   with self.subTest(target=target):
+    key=mounts[target]
+    self.assertEqual(key['source'],str(ROOT/'deploy'/'no-key'))
+    self.assertIs(key.get('read_only'),True)
+    self.assertFalse(key.get('bind',{}).get('create_host_path',False))
+  self.assertEqual(sorted(os.listdir(ROOT/'deploy'/'no-key')),['README.md'])
+ def test_generation_profile_is_the_same_services(self):
+  for profile in ('generation','chutes'):
+   with self.subTest(profile=profile):
+    services=self.render(profile,**CHUTES_ENV)
+    for name in CHUTES:self.assertIn(name,services)
+ def test_provider_and_failover_settings_reach_the_sidecar(self):
+  gen=self.render('generation',**CHUTES_ENV)['chutes-generation']['environment']
+  # Defaults: Chutes, no failover, attempt timeout left to the sidecar.
+  self.assertEqual(gen['GENERATION_PROVIDERS'],'chutes')
+  for old in ('GENERATION_PROVIDER','GENERATION_FAILOVER','GENERATION_FAILOVER_PROVIDER'):self.assertNotIn(old,gen)
+  self.assertEqual((gen['ENGY_MODEL'],gen['GEN_ATTEMPT_TIMEOUT_SECONDS']),('',''))
+  self.assertEqual((gen['ENGY_API_KEY_FILE'],gen['ENGY_LEDGER_PATH']),('/run/engy/api-key','/state/engy-hosted.sqlite'))
+  self.assertEqual(gen['CHUTES_LEDGER_PATH'],'/state/hosted.sqlite')
+  self.assertNotEqual(gen['ENGY_LEDGER_PATH'],gen['CHUTES_LEDGER_PATH'])
+  values=dict(CHUTES_ENV,GENERATION_PROVIDERS='engy,chutes',ENGY_MODEL='synthetic-engy-model',ENGY_KEY_DIR='/synthetic/engy-keys',
+              ENGY_LEDGER_ID='00000000-0000-4000-8000-000000000002',GEN_ATTEMPT_TIMEOUT_SECONDS='10')
+  services=self.render('generation',**values)
+  gen=services['chutes-generation']['environment'];proxy=services['chutes-genproxy']['environment']
+  self.assertEqual((gen['GENERATION_PROVIDERS'],gen['ENGY_MODEL'],gen['ENGY_LEDGER_ID']),('engy,chutes','synthetic-engy-model',values['ENGY_LEDGER_ID']))
+  self.assertEqual(gen['GEN_ATTEMPT_TIMEOUT_SECONDS'],'10')
+  key={v['target']:v for v in services['chutes-generation']['volumes']}['/run/engy']
+  self.assertEqual((key['type'],key['source'],key.get('read_only')),('bind','/synthetic/engy-keys',True))
+  # The proxy and the miner read the same provider and model settings as the sidecar.
+  self.assertEqual((proxy['GENERATION_PROVIDERS'],proxy['ENGY_MODEL']),('engy,chutes','synthetic-engy-model'))
+  miner=services['miner']['environment']
+  self.assertEqual((miner['GENERATION_PROVIDERS'],miner['ENGY_MODEL']),('engy,chutes','synthetic-engy-model'))
+ def test_miner_provider_settings_only_when_set(self):
+  miner=self.render()['miner']['environment']
+  self.assertIsNone(miner.get('GENERATION_PROVIDERS'));self.assertIsNone(miner.get('ENGY_MODEL'))
+ def test_no_engy_key_in_any_environment(self):
+  for name,svc in self.render('generation',**CHUTES_ENV).items():
+   self.assertNotIn('ENGY_API_KEY',svc.get('environment') or {},name)
  def test_generation_settings_and_routing(self):
   services=self.render('chutes',**CHUTES_ENV)
   gen,proxy,cpu=(services[n]['environment'] for n in ('chutes-generation','chutes-genproxy','cpu-model-proxy'))

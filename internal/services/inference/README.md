@@ -10,7 +10,7 @@ The same image also runs the separate Chutes generation service. For a complete 
 |---|---|
 | `miner-inference-service` | CPU embedding and reranking on port `9200` |
 | `cpu-model-proxy` | Registers those capabilities and forwards requests to the inference service |
-| `chutes-generation` | Optional hosted generation on port `19201`; see [Chutes generation](../../../docs/GENERATION_CHUTES.md) |
+| `chutes-generation` | Optional hosted generation (Chutes or Engy, optional failover) on port `19201`; see [generation](../../../docs/GENERATION.md) |
 | `chutes-genproxy` | Registers the generation capability and forwards to the Chutes service |
 
 The CPU profile serves both embedding and reranking through `cpu-model-proxy`. The GPU profile uses vLLM for embedding and keeps reranking on this CPU service. These backend ports are private to the Compose network.
@@ -84,6 +84,6 @@ Most tests stub model libraries. They check request handling, generation account
 
 Generation is available only through the Chutes service. `GEN_OPENAI_URL` and a `GENERATION_CONNECTOR` other than `chutes` disable generation; they do not redirect it to another provider. Embedding and reranking continue to work.
 
-The [Chutes reference](../../../docs/GENERATION_CHUTES.md) covers credentials, the persistent ledger, concurrency, deadlines and retries. `CHUTES_MAX_CONCURRENT` controls generation concurrency; the older `GEN_MAX_INFLIGHT`, `GEN_MAX_QUEUE` and `HOSTED_*` concurrency/recovery settings are ignored by that service.
+The [generation reference](../../../docs/GENERATION.md) covers credentials, the persistent ledger, concurrency, deadlines and retries. `CHUTES_MAX_CONCURRENT` controls generation concurrency; the older `GEN_MAX_INFLIGHT`, `GEN_MAX_QUEUE` and `HOSTED_*` concurrency/recovery settings are ignored by that service.
 
 Generation selects supplied contexts, builds the prompt and checks the answer's citations and support. These checks use lexical heuristics: they can reject a valid paraphrase or miss a contradiction expressed with similar words. They do not establish semantic entailment. The grounding implementation and tests are in `grounding.py` and `test_grounding.py`.

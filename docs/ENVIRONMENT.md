@@ -51,7 +51,7 @@ Compatibility details for custom deployments:
 |---|---|---|
 | `COMPOSE_PROJECT_NAME` | Unique, stable name per miner | Scopes containers, networks and named volumes; preserve it on upgrades |
 | `COMPOSE_FILE` | Root file plus `deploy/compose/cpu.yml` or `deploy/compose/gpu.yml` | Selects one supported profile; root alone starts overlapping CPU/GPU services |
-| `COMPOSE_PROFILES` | Unset, or `chutes` | Adds hosted generation |
+| `COMPOSE_PROFILES` | Unset, or `generation` (earlier name `chutes`) | Adds hosted generation |
 | `GIT_COMMIT` | Build default `dev` | Set with `GIT_COMMIT=$(git rev-parse --short=7 HEAD) docker compose build` to report the built commit |
 | `VLLM_IMAGE` | Required by the GPU override | Operator-tested vLLM image pinned by digest |
 
@@ -80,7 +80,7 @@ Preserve the certificate volume. Sidecars load the trusted certificate at startu
 | `MINER_MODEL_DEVICE` | `cpu` | Inference device; does not select the GPU Compose profile |
 | `HF_TOKEN` | Empty | Optional Hugging Face credential for vLLM downloads; keep it private |
 | `NVIDIA_VISIBLE_DEVICES` | `all` | GPUs made available to vLLM |
-| `GENERATION_ENABLED` | Runtime `false`, Compose fallback `true`, production template `false` | Keep explicitly `false` until Chutes is configured and verified |
+| `GENERATION_ENABLED` | Runtime `false`, Compose fallback `true`, production template `false` | Keep explicitly `false` until your generation provider is configured and verified |
 
 Advertising a model does not install it. An empty catalog list advertises no catalog models. Changing the embedding model for existing data requires migration and re-embedding.
 
@@ -128,15 +128,15 @@ These require changes to the relevant service's environment in a Compose overrid
 - `MAX_BODY_BYTES`, `SERVER_READ_TIMEOUT_SECONDS`, `SERVER_WRITE_TIMEOUT_SECONDS`, `SERVER_IDLE_TIMEOUT_SECONDS`, `MINER_REGISTRATION_INTERVAL_SECONDS` and `ALLOW_UNSUPPORTED_DB_ENGINE`.
 - `EPISTULA_ENVELOPE_REQUIRED` and `RESPONSE_SIGNING_ENABLED`. Keep authentication and signed responses enabled publicly.
 - Proxy `CAPABILITIES` and `MODELS`. The CPU profile advertises embedding and reranking; the GPU profile gives embedding to the GPU proxy and reranking to the CPU proxy.
-- Chutes timeout controls listed in [the generation reference](GENERATION_CHUTES.md#deadlines-how-a-slow-completion-surfaces).
+- Generation timeout controls listed in [the generation reference](GENERATION.md#deadlines-how-a-slow-completion-surfaces).
 
 Sidecar `REGISTER_ON_START` is fixed to `true` in Compose. Setting that name in `.env` does not stop sidecar registration or the miner's API registration loop. The `MINER_EXTERNAL_IP` and `MINER_ADVERTISE_*` helpers do not replace `MINER_API_URL` in the current startup path.
 
 ## Generation backend
 
-Use [the Chutes setup](GENERATION_CHUTES.md). `CHUTES_KEY_DIR` holds the credential file. `CHUTES_STATE_DIR` optionally replaces the named ledger volume, and `CHUTES_LEDGER_ID` optionally pins the ledger identity. Preserve existing ledger storage when changing either setting.
+Use [the generation setup](GENERATION.md). `GENERATION_PROVIDERS` lists the providers in order (default `chutes`; for example `engy,chutes`): the first serves requests and the second, if listed, is the failover. `CHUTES_KEY_DIR` and `ENGY_KEY_DIR` hold each provider's credential file. `CHUTES_STATE_DIR` optionally replaces the named ledger volume, and `CHUTES_LEDGER_ID` / `ENGY_LEDGER_ID` optionally pin each provider's ledger identity. Preserve existing ledger storage when changing these settings.
 
-`GEN_OPENAI_URL` and connectors other than `chutes` disable generation. `MINER_GEN_MODEL` does not enable a local backend. `GEN_OPENAI_TIMEOUT_SECONDS` in `.env` reaches only the CPU inference service in stock Compose, not the Chutes service.
+`GEN_OPENAI_URL` and connectors other than `chutes` disable generation. `MINER_GEN_MODEL` does not enable a local backend. `GEN_OPENAI_TIMEOUT_SECONDS` in `.env` reaches only the CPU inference service in stock Compose, not the generation service.
 
 ## Advanced settings
 
@@ -144,7 +144,7 @@ Apply changes with `docker compose up -d`, which recreates affected containers. 
 
 ### Generation model (`CHUTES_MODEL`)
 
-Set `CHUTES_MODEL` explicitly to the exact provider `org/name` ID. The template uses `Qwen/Qwen3.8-27B-TEE`. Check current provider capacity before changing it.
+Set `CHUTES_MODEL` explicitly to the exact provider `org/name` ID. The template uses `Qwen/Qwen3.8-27B-TEE`. Check current provider capacity before changing it. With Engy first in `GENERATION_PROVIDERS`, the model is `ENGY_MODEL` (default `qwen3.8-27b`) and the miner, sidecar and proxy all advertise `engy/<ENGY_MODEL>`.
 
 Compose sends the value to the miner, the sidecar and the generation proxy. They must agree. If it is unset or empty, the miner falls back to its code default, but the sidecar and proxy receive empty values. That combination does not serve generation; it reports `hosted configuration invalid`.
 
@@ -154,12 +154,13 @@ Compose sends the value to the miner, the sidecar and the generation proxy. They
 |---|---|---|---|
 | `GENERATION_BACKEND_TIMEOUT_SECONDS` | `58` | Miner | Generation deadline; the default fits the API's 60-second scoring window |
 | `GENERATE_MAX_INFLIGHT` | `8` | Miner | Concurrent generation requests accepted |
-| `CHUTES_MAX_CONCURRENT` | `4` | Chutes service | Provider concurrency, allowed `1`–`16`; up to twice as many requests can wait |
+| `GENERATION_MAX_CONCURRENT` | `4` | Generation service | Provider concurrency for whichever provider serves, allowed `1`–`16` (earlier name `CHUTES_MAX_CONCURRENT` still read when this is unset); up to twice as many requests can wait |
+| `GEN_ATTEMPT_TIMEOUT_SECONDS` | `25` (`12` with failover) | Generation service | Seconds before a stalled provider attempt is retried or moved to the failover provider |
 | `MINER_EMBED_BATCH_SIZE` | `64` | CPU inference | Embedding batch size |
 | `MINER_RERANK_BATCH_SIZE` | `32` | CPU inference | Rerank batch size |
 | `VLLM_GPU_MEMORY_UTILIZATION` | `0.12` | vLLM | GPU memory share |
 | `VLLM_MAX_MODEL_LEN` | `512` | vLLM | Model context length |
 
-Choose concurrency limits from measured host and provider capacity. If `CHUTES_MAX_CONCURRENT` exceeds 8, account for the miner's `GENERATE_MAX_INFLIGHT` limit too.
+Choose concurrency limits from measured host and provider capacity. If `GENERATION_MAX_CONCURRENT` exceeds 8, account for the miner's `GENERATE_MAX_INFLIGHT` limit too.
 
-The Chutes service ignores `GEN_MAX_INFLIGHT`, `GEN_MAX_QUEUE`, `HOSTED_MAX_OUTSTANDING`, `HOSTED_MAX_CONCURRENT`, `HOSTED_RECOVERY_POLICY` and `HOSTED_UNKNOWN_AGE_OUT_SECONDS`, logging `setting_ignored`. Use `CHUTES_MAX_CONCURRENT`. Unknown provider attempts stop counting against admission after five minutes; their records remain in the ledger.
+The generation service ignores `GEN_MAX_INFLIGHT`, `GEN_MAX_QUEUE`, `HOSTED_MAX_OUTSTANDING`, `HOSTED_MAX_CONCURRENT`, `HOSTED_RECOVERY_POLICY` and `HOSTED_UNKNOWN_AGE_OUT_SECONDS`, logging `setting_ignored`. Use `GENERATION_MAX_CONCURRENT`. Unknown provider attempts stop counting against admission after five minutes; their records remain in the ledger.

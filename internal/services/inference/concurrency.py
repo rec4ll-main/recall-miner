@@ -19,7 +19,7 @@ Semantics (documented for operators / #65):
   this limiter — it is not a complete bounded transport design.
 - Restart clears in-memory counters (no durable queue).
 - The Chutes generation sidecar does not read GEN_MAX_INFLIGHT / GEN_MAX_QUEUE:
-  service.py installs its limiter from CHUTES_MAX_CONCURRENT (N active, 2*N
+  service.py installs its limiter from GENERATION_MAX_CONCURRENT (N active, 2*N
   queued) with install_generation_limiter(). from_env() stays the CPU
   inference service's limiter, unchanged.
 """

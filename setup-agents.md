@@ -12,7 +12,7 @@ Record these non-secret deployment details:
 | Host and port | Public IP or DNS name and an unused inbound TCP port, usually `6001` |
 | Hotkey | Public SS58 address registered on finney subnet 31 |
 | Profile | CPU or GPU; GPU needs a tested vLLM image pinned by digest |
-| Generation | Whether to enable Chutes, with its own credential and provider capacity |
+| Generation | Whether to enable hosted generation (Chutes or Engy, optional failover), with its own credentials and provider capacity |
 | Isolation | An unused checkout directory, Compose project name and data volumes |
 
 Check available CPU, memory and disk against [the sizing guidance](SETUP.md#hardware). Smaller hosts need workload measurements before accepting production traffic. Do not replace another stack's configuration or reuse its hotkey, port or volumes.
@@ -23,7 +23,7 @@ Check available CPU, memory and disk against [the sizing guidance](SETUP.md#hard
 2. [Get the release](SETUP.md#3-get-the-code). Use the public release tag and its accompanying documentation.
 3. [Configure the miner](SETUP.md#4-configure-env). Generate a unique internal API key and select one Compose override. Keep production checks enabled.
 4. [Configure native TLS](SETUP.md#5-tls-and-the-public-endpoint). Publish only the miner port. A TLS-terminating proxy changes the key the Recall API expects.
-5. If needed, [configure Chutes](SETUP.md#6-optional-generation-with-chutes). Store the key outside the checkout and keep generation disabled until its health check passes. A provider test may incur a charge.
+5. If needed, [configure hosted generation](SETUP.md#6-optional-hosted-generation). Store the key outside the checkout and keep generation disabled until its health check passes. A provider test may incur a charge.
 6. [Build and start](SETUP.md#7-start). Run the volume-permission check, start the miner, wait for its certificate, then start the remaining services.
 7. [Verify the deployment](SETUP.md#8-verify) and record the results below.
 
@@ -44,6 +44,6 @@ These checks establish installation and connectivity. Record any missing or fail
 
 Record the release, host, port, public hotkey, Compose project, enabled capabilities, verification results and unresolved issues. Record where protected backups are kept, not their contents.
 
-Keep `.env` and the persistent volumes through upgrades. With Chutes, keep the generation ledger too. Follow [the update procedure](SETUP.md#update-to-a-new-release), then repeat the acceptance checks.
+Keep `.env` and the persistent volumes through upgrades. With generation, keep the generation ledgers too. Follow [the update procedure](SETUP.md#update-to-a-new-release), then repeat the acceptance checks.
 
 Use `docker compose stop` or `docker compose restart` for routine maintenance. `docker compose down -v`, volume removal and volume pruning delete persistent state; they are not recovery steps. A hotkey change needs the [fresh instance procedure](docs/FRESH_START.md).

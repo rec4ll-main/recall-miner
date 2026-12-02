@@ -7,7 +7,7 @@ A miner runs these services on your infrastructure. The Go miner process exposes
 - **Vector DB**: Qdrant, through `miner-db-service`.
 - **Embedding**: a CPU inference service, or vLLM on a GPU.
 - **Rerank**: the CPU inference service.
-- **Generation** (optional): the Chutes sidecar, which calls a hosted model on Chutes.
+- **Generation** (optional): the generation sidecar, which calls a hosted model on Chutes or Engy, with optional failover to the other.
 
 The supported deployment uses Docker Compose. The miner signs registration, heartbeats and responses with its Bittensor hotkey. Customers use the Recall API; they do not call miners directly.
 
@@ -38,7 +38,7 @@ For repeatable deployments, use the [deployment checklist](setup-agents.md) alon
 | Task | Guide |
 |---|---|
 | Configure or tune a miner | [Environment reference](docs/ENVIRONMENT.md) |
-| Add hosted generation | [Chutes generation](docs/GENERATION_CHUTES.md) |
+| Add hosted generation | [Generation with Chutes or Engy](docs/GENERATION.md) |
 | Update, back up or troubleshoot | [Operations](SETUP.md#10-operations) · [Troubleshooting](SETUP.md#12-troubleshooting) |
 | Move to a new hotkey | [Fresh instance setup](docs/FRESH_START.md) |
 | Work on a backend | [Inference service](internal/services/inference/README.md) · [Storage service](internal/services/storage/README.md) |

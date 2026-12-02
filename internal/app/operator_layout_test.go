@@ -50,7 +50,7 @@ func TestSupportedComposeOverrides(t *testing.T) {
 // The operator guides reference files and anchors that exist.
 func TestOperatorGuideLinksResolve(t *testing.T) {
 	root := repoRoot(t)
-	for _, rel := range []string{"README.md", "SETUP.md", "docs/ENVIRONMENT.md", "docs/FRESH_START.md", "docs/GENERATION_CHUTES.md", "setup-agents.md"} {
+	for _, rel := range []string{"README.md", "SETUP.md", "docs/ENVIRONMENT.md", "docs/FRESH_START.md", "docs/GENERATION.md", "setup-agents.md"} {
 		raw, err := os.ReadFile(filepath.Join(root, rel))
 		if err != nil {
 			t.Fatal(err)

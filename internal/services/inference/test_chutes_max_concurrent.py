@@ -31,7 +31,7 @@ import service  # noqa: E402
 HERE = os.path.dirname(os.path.abspath(__file__))
 BODY = "ab" * 32
 MODEL = "synthetic-org/synthetic-model"
-INVALID = "CHUTES_MAX_CONCURRENT must be a whole number from 1 to 16"
+INVALID = "GENERATION_MAX_CONCURRENT must be a whole number from 1 to 16"
 RETIRED = ("GEN_MAX_INFLIGHT", "GEN_MAX_QUEUE", "HOSTED_MAX_OUTSTANDING", "HOSTED_MAX_CONCURRENT",
            "HOSTED_RECOVERY_POLICY", "HOSTED_UNKNOWN_AGE_OUT_SECONDS")
 
@@ -146,7 +146,7 @@ class ChutesSidecarConcurrency(unittest.TestCase):
         events = ignored(stderr)
         self.assertEqual(set(events), set(RETIRED))
         for name in ("GEN_MAX_INFLIGHT", "GEN_MAX_QUEUE", "HOSTED_MAX_OUTSTANDING", "HOSTED_MAX_CONCURRENT"):
-            self.assertEqual(events[name]["replacement"], "CHUTES_MAX_CONCURRENT")
+            self.assertEqual(events[name]["replacement"], "GENERATION_MAX_CONCURRENT")
         for name in RETIRED:
             self.assertIn("ignored", events[name]["detail"])
 
@@ -232,6 +232,14 @@ class Helpers(unittest.TestCase):
         self.assertEqual(service.chutes_concurrency_settings({}), (4, 25.0, ""))
         self.assertEqual(service.chutes_concurrency_settings({"CHUTES_MAX_CONCURRENT": "16"}), (16, 25.0, ""))
         self.assertEqual(service.chutes_concurrency_settings({"GEN_ACQUIRE_TIMEOUT_SECONDS": "10"}), (4, 10.0, ""))
+        # GENERATION_MAX_CONCURRENT is the setting; the earlier name is read only when it is empty.
+        self.assertEqual(service.chutes_concurrency_settings({"GENERATION_MAX_CONCURRENT": "7"}), (7, 25.0, ""))
+        self.assertEqual(service.chutes_concurrency_settings(
+            {"GENERATION_MAX_CONCURRENT": "7", "CHUTES_MAX_CONCURRENT": "3"}), (7, 25.0, ""))
+        self.assertEqual(service.chutes_concurrency_settings(
+            {"GENERATION_MAX_CONCURRENT": "", "CHUTES_MAX_CONCURRENT": "3"}), (3, 25.0, ""))
+        self.assertEqual(service.chutes_concurrency_settings({"GENERATION_MAX_CONCURRENT": "17"}),
+                         (None, None, INVALID))
         for bad in ("0", "17", "999", "-3", "x", "1.0"):
             with self.subTest(bad=bad):
                 self.assertEqual(service.chutes_concurrency_settings({"CHUTES_MAX_CONCURRENT": bad}),

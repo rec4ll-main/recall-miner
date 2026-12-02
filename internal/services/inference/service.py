@@ -19,7 +19,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from generation_diagnostics import Trace, create_trace, observe
 from concurrency import GenerationLimiter, GenerationOverloaded, get_generation_limiter, install_generation_limiter
-from hosted_provider import ChutesConfig, HostedProviderError, completed_hosted_text, provider_terminal_usage
+from hosted_provider import (APPROVED_ENDPOINTS, PROVIDER_LABELS, ChutesConfig, HostedProviderError,
+                             completed_hosted_text, generation_provider, generation_providers,
+                             provider_terminal_usage)
 from hosted_accounting import (AGING_POLICY, MAX_CONCURRENT_LIMIT, HostedLedger, HostedAdmissionBlocked,
                                HostedRequestKeyConflict, HostedSlotsBusy)
 from controlled_chutes import prepare_controlled, validate_typed, CONTRACT
@@ -134,6 +136,9 @@ GEN_OPENAI_TIMEOUT = float(os.getenv("GEN_OPENAI_TIMEOUT_SECONDS", "58"))
 # fail the whole request and the retry can still answer inside the scoring window.
 # The request deadline (deadline_ms, else GEN_OPENAI_TIMEOUT from admission) stays the hard cap.
 GEN_ATTEMPT_TIMEOUT_DEFAULT = 25.0
+# With failover on, a stalled first attempt moves to the other provider sooner (an explicit
+# GEN_ATTEMPT_TIMEOUT_SECONDS still wins), leaving the failover attempt about 44 s.
+GEN_ATTEMPT_TIMEOUT_FAILOVER_DEFAULT = 12.0
 _ATTEMPT_TIMEOUT_ENV = os.getenv("GEN_ATTEMPT_TIMEOUT_SECONDS", "").strip()
 try:
     GEN_ATTEMPT_TIMEOUT = float(_ATTEMPT_TIMEOUT_ENV) if _ATTEMPT_TIMEOUT_ENV else GEN_ATTEMPT_TIMEOUT_DEFAULT
@@ -143,13 +148,30 @@ except ValueError:
 # process starts and keeps serving embedding/rerank, Chutes stays disabled (its credential is
 # not read), /generate answers 503 generation_disabled and nothing is dispatched.
 UNSUPPORTED_GENERATION_CONFIG = bool(os.getenv("GEN_OPENAI_URL")) or os.getenv("GENERATION_CONNECTOR", "chutes") != "chutes"
+# GENERATION_PROVIDERS: ordered list of hosted providers (chutes, engy; default chutes). The first
+# approved entry is the primary; the next one, if any, is the failover provider. Entries that are
+# not approved providers are ignored with one startup line each (and listed on /health). A list
+# that names no approved provider refuses generation only, like a legacy connector; embedding and
+# rerank keep serving. A primary whose key or ledger cannot be used refuses generation as before:
+# the list order is the operator's choice, so the failover provider is never promoted.
+PRIMARY_PROVIDER = generation_provider(os.environ)
+IGNORED_PROVIDERS = generation_providers(os.environ)[1]
+for _ignored in IGNORED_PROVIDERS:
+    print(json.dumps({"event": "generation_provider_ignored", "entry": _ignored,
+                      "reason": "GENERATION_PROVIDERS entries must be chutes or engy"}),
+          file=sys.stderr, flush=True)
 if UNSUPPORTED_GENERATION_CONFIG:
     print(json.dumps({"event": "generation_refused", "reason": "only the Chutes generation connector is supported",
                       "action": "unset GEN_OPENAI_URL and set GENERATION_CONNECTOR=chutes; embedding and rerank keep serving"}),
           file=sys.stderr, flush=True)
     CHUTES_CONFIG = ChutesConfig()
+elif PRIMARY_PROVIDER is None:
+    print(json.dumps({"event": "generation_refused", "reason": "GENERATION_PROVIDERS names no supported provider (chutes, engy)",
+                      "action": "set GENERATION_PROVIDERS, for example chutes or engy,chutes; embedding and rerank keep serving"}),
+          file=sys.stderr, flush=True)
+    CHUTES_CONFIG = ChutesConfig()
 else:
-    CHUTES_CONFIG = ChutesConfig.from_env(os.environ)
+    CHUTES_CONFIG = ChutesConfig.from_env(os.environ, PRIMARY_PROVIDER)
 CHUTES_PROVIDER_OUTPUT_DEFAULT = True
 CONTROLLED_PROFILE = None
 HOSTED_LEDGER = None
@@ -169,24 +191,26 @@ def _is_ledger_id(value) -> bool:
     return True
 
 
-# Chutes sidecar concurrency: one operator setting. CHUTES_MAX_CONCURRENT (1..16, default 4) is
-# how many generation requests this sidecar sends to Chutes at once. It sets the generation
+# Generation sidecar concurrency: one operator setting. GENERATION_MAX_CONCURRENT (1..16, default 4)
+# is how many generation requests this sidecar sends to its provider at once, whichever provider
+# serves. CHUTES_MAX_CONCURRENT, its earlier name, is still read when GENERATION_MAX_CONCURRENT is
+# unset or empty. It sets the generation
 # limiter to N active requests with up to 2*N waiting for a slot, and the ledger to N active
 # hosted attempts (one slot lock each). An empty value means unset.
 CHUTES_MAX_CONCURRENT_DEFAULT = 4
 CHUTES_QUEUE_PER_REQUEST = 2
-CHUTES_MAX_CONCURRENT_INVALID = "CHUTES_MAX_CONCURRENT must be a whole number from 1 to %d" % MAX_CONCURRENT_LIMIT
+CHUTES_MAX_CONCURRENT_INVALID = "GENERATION_MAX_CONCURRENT must be a whole number from 1 to %d" % MAX_CONCURRENT_LIMIT
 CHUTES_ACQUIRE_TIMEOUT_INVALID = "GEN_ACQUIRE_TIMEOUT_SECONDS must be a number of seconds"
 # The ledger's one brake mode (carried-unknown-aging-v1): an unknown outcome stops counting
 # after five minutes (the ledger minimum; a provider request ends within the ~56 s budget). That policy accepts only the retained outstanding bound two; admission is
 # then N active attempts plus at most hosted_accounting.MAX_CARRIED_UNKNOWN carried unknowns.
 CHUTES_UNKNOWN_AGE_OUT_SECONDS = 300
 CHUTES_LEDGER_BOUND = 2
-# Settings CHUTES_MAX_CONCURRENT replaced: name -> (replacement, what happens now). Accepted for
+# Settings GENERATION_MAX_CONCURRENT replaced: name -> (replacement, what happens now). Accepted for
 # one release in the Chutes sidecar's environment: each non-empty one is logged once at startup
 # and ignored. The CPU inference service still reads GEN_MAX_INFLIGHT / GEN_MAX_QUEUE.
-_CONCURRENCY = ("CHUTES_MAX_CONCURRENT",
-                "ignored; CHUTES_MAX_CONCURRENT sets how many requests go to Chutes at once")
+_CONCURRENCY = ("GENERATION_MAX_CONCURRENT",
+                "ignored; GENERATION_MAX_CONCURRENT sets how many requests go to the provider at once")
 _BRAKE = ("none", "ignored; an unknown Chutes outcome always stops counting after five minutes "
                   "(the ledger keeps the record)")
 RETIRED_CHUTES_SETTINGS = {
@@ -201,11 +225,55 @@ RETIRED_CHUTES_SETTINGS = {
 _RETIRED_POLICIES = ("legacy", "carried-unknown-v1")
 
 
+# Each provider keeps its own ledger file in the sidecar's state directory, so stalled calls on
+# one provider never hold admission on the other. Chutes keeps its earlier settings and file
+# (CHUTES_LEDGER_PATH, CHUTES_LEDGER_ID), so an upgrade opens the same ledger.
+PROVIDER_LEDGER_ENV = {"chutes": ("CHUTES_LEDGER_PATH", "CHUTES_LEDGER_ID"),
+                       "engy": ("ENGY_LEDGER_PATH", "ENGY_LEDGER_ID")}
+# Carried unknown outcomes each ledger admits past (see hosted_accounting): None keeps the
+# ledger default of two for Chutes (spend protection). An Engy call costs a small fraction of
+# a cent, so its ledger rides out a burst of stalled calls instead of refusing all generation.
+PROVIDER_CARRIED_UNKNOWN = {"chutes": None, "engy": 8}
+
+
+def _ledger_settings(provider, env) -> tuple:
+    path_name, id_name = PROVIDER_LEDGER_ENV[provider]
+    return (env.get(path_name) or "").strip(), (env.get(id_name) or "").strip(), id_name
+
+
+def _open_provider_ledger(provider, env, concurrent) -> tuple:
+    """(ledger, "") for `provider`, or (None, plain reason). Never raises."""
+    path, ledger_id, id_name = _ledger_settings(provider, env)
+    if not path:
+        return None, "hosted ledger not configured"
+    try:
+        ledger_opts = dict(max_outstanding=CHUTES_LEDGER_BOUND, recovery_policy=AGING_POLICY,
+                           unknown_age_out_seconds=CHUTES_UNKNOWN_AGE_OUT_SECONDS,
+                           max_concurrent=concurrent,
+                           max_carried_unknown=PROVIDER_CARRIED_UNKNOWN[provider])
+        if ledger_id in LEDGER_ID_PLACEHOLDERS:
+            ledger = HostedLedger.open_or_create(path, **ledger_opts)
+            if ledger.created:
+                print(json.dumps({"event": "hosted_ledger_created", "provider": provider, "path": path}),
+                      file=sys.stderr, flush=True)
+            return ledger, ""
+        if _is_ledger_id(ledger_id):
+            return HostedLedger.open_existing(path, ledger_id, **ledger_opts), ""
+        reason = LEDGER_ID_INVALID if provider == "chutes" else (
+            "%s must be a ledger id (UUID) or left empty" % id_name)
+        print(json.dumps({"event": "generation_refused", "reason": reason,
+                          "action": "embedding and rerank keep serving"}), file=sys.stderr, flush=True)
+        return None, reason
+    except HostedAdmissionBlocked as exc:
+        return None, str(exc)
+
+
 def chutes_concurrency_settings(env) -> tuple:
     """(N, acquire_timeout_seconds, "") for the Chutes sidecar, or (None, None, plain reason)
-    when CHUTES_MAX_CONCURRENT or GEN_ACQUIRE_TIMEOUT_SECONDS is invalid. GEN_ACQUIRE_TIMEOUT_SECONDS
-    keeps its earlier meaning (queue wait cap, default 25 s)."""
-    raw = (env.get("CHUTES_MAX_CONCURRENT") or "").strip()
+    when GENERATION_MAX_CONCURRENT (or its earlier name CHUTES_MAX_CONCURRENT) or
+    GEN_ACQUIRE_TIMEOUT_SECONDS is invalid. GEN_ACQUIRE_TIMEOUT_SECONDS keeps its earlier meaning
+    (queue wait cap, default 25 s)."""
+    raw = (env.get("GENERATION_MAX_CONCURRENT") or "").strip() or (env.get("CHUTES_MAX_CONCURRENT") or "").strip()
     if not raw:
         concurrent = CHUTES_MAX_CONCURRENT_DEFAULT
     elif re.fullmatch(r"[0-9]{1,3}", raw) and 1 <= int(raw) <= MAX_CONCURRENT_LIMIT:
@@ -256,33 +324,15 @@ if CHUTES_CONFIG.enabled:
         HOSTED_LEDGER_ERROR = _chutes_settings_error
         print(json.dumps({"event": "generation_refused", "reason": _chutes_settings_error,
                           "action": "embedding and rerank keep serving"}), file=sys.stderr, flush=True)
-    elif os.getenv("CHUTES_LEDGER_PATH"):
+    elif _ledger_settings(CHUTES_CONFIG.provider, os.environ)[0]:
         # Open (or, on first start, create) the ledger; every strict check still applies.
         # Failure blocks generation only; embedding/rerank keep serving.
         # Admission after an unknown outcome is always the self-recovering brake: a pending
         # attempt older than CHUTES_UNKNOWN_AGE_OUT_SECONDS (five minutes) stops holding admission;
         # the row stays pending (the possible-spend record is kept). The ledger file records no
         # policy, so a ledger written under an earlier policy opens unchanged.
-        try:
-            ledger_id = os.getenv("CHUTES_LEDGER_ID", "").strip()
-            ledger_opts = dict(max_outstanding=CHUTES_LEDGER_BOUND, recovery_policy=AGING_POLICY,
-                               unknown_age_out_seconds=CHUTES_UNKNOWN_AGE_OUT_SECONDS,
-                               max_concurrent=_chutes_concurrent)
-            if ledger_id in LEDGER_ID_PLACEHOLDERS:
-                HOSTED_LEDGER = HostedLedger.open_or_create(os.environ["CHUTES_LEDGER_PATH"], **ledger_opts)
-                if HOSTED_LEDGER.created:
-                    print(json.dumps({"event": "hosted_ledger_created", "path": os.environ["CHUTES_LEDGER_PATH"]}),
-                          file=sys.stderr, flush=True)
-            elif _is_ledger_id(ledger_id):
-                HOSTED_LEDGER = HostedLedger.open_existing(os.environ["CHUTES_LEDGER_PATH"], ledger_id,
-                                                           **ledger_opts)
-            else:
-                print(json.dumps({"event": "generation_refused", "reason": LEDGER_ID_INVALID,
-                                  "action": "embedding and rerank keep serving"}), file=sys.stderr, flush=True)
-                raise HostedAdmissionBlocked(LEDGER_ID_INVALID)
-            HOSTED_LEDGER_ERROR = ""
-        except HostedAdmissionBlocked as exc:
-            HOSTED_LEDGER_ERROR = str(exc)
+        HOSTED_LEDGER, HOSTED_LEDGER_ERROR = _open_provider_ledger(CHUTES_CONFIG.provider, os.environ,
+                                                                   _chutes_concurrent)
 # Attempts whose request is still running in this process. Only these are
 # excluded from "unresolved hold"; an attempt leaves this set when its request
 # exits, recorded terminal or not, and a still-pending one then holds admission.
@@ -294,6 +344,84 @@ def hosted_available() -> bool:
     with _HOSTED_IN_FLIGHT_LOCK:
         own = frozenset(_HOSTED_IN_FLIGHT)
     return HOSTED_LEDGER.available(in_flight=own)
+
+
+# Failover: the entry after the primary in GENERATION_PROVIDERS (for example chutes in
+# "engy,chutes"). One entry means no failover. The failover provider has its own settings, ledger
+# file and in-flight set. A failover provider that cannot be used (key or ledger) turns failover
+# off with one startup line and the reason on /health; it never blocks the primary provider.
+# Only two providers are approved, so after duplicates are dropped there is never a third entry.
+
+
+def failover_settings(env, primary) -> tuple:
+    """(requested, provider, reason): the provider listed after `primary`, if any."""
+    providers, _ = generation_providers(env)
+    rest = [name for name in providers if name != primary]
+    if not rest:
+        return False, None, ""
+    return True, rest[0], ""
+
+
+class HostedTarget:
+    """The failover provider: its settings, its own ledger and its own running attempts."""
+
+    def __init__(self, config, ledger):
+        self.config = config
+        self.ledger = ledger
+        self.provider = config.provider
+        # Dispatch base: the provider's approved endpoint (config.request() refuses any other).
+        self.base_url = config.base_url
+        self.in_flight = set()
+        self.lock = threading.Lock()
+
+    def available(self) -> bool:
+        with self.lock:
+            own = frozenset(self.in_flight)
+        return self.ledger.available(in_flight=own)
+
+
+def build_failover(env, primary_config, concurrent) -> tuple:
+    """(HostedTarget or None, requested, plain reason). Never raises."""
+    requested, name, reason = failover_settings(env, primary_config.provider)
+    if name is None:
+        return None, requested, reason
+    label = PROVIDER_LABELS[name]
+    try:
+        config = ChutesConfig.from_env(env, name)
+        config.request([{"role": "user", "content": ""}], 1, 0)
+    except HostedProviderError as exc:
+        return None, True, "%s failover: %s" % (label, exc)
+    except Exception:
+        return None, True, "%s failover configuration invalid" % label
+    ledger, error = _open_provider_ledger(name, env, concurrent)
+    if ledger is None:
+        return None, True, "%s failover: %s" % (label, error)
+    return HostedTarget(config, ledger), True, ""
+
+
+FAILOVER = None
+FAILOVER_REQUESTED = False
+FAILOVER_REASON = ""
+if CHUTES_CONFIG.enabled and not _chutes_settings_error:
+    FAILOVER, FAILOVER_REQUESTED, FAILOVER_REASON = build_failover(
+        os.environ, CHUTES_CONFIG, _chutes_concurrent or CHUTES_MAX_CONCURRENT_DEFAULT)
+    if FAILOVER is not None:
+        print(json.dumps({"event": "generation_failover_ready", "provider": CHUTES_CONFIG.provider,
+                          "failover_provider": FAILOVER.provider}), file=sys.stderr, flush=True)
+        if not _ATTEMPT_TIMEOUT_ENV:
+            GEN_ATTEMPT_TIMEOUT = GEN_ATTEMPT_TIMEOUT_FAILOVER_DEFAULT
+    elif FAILOVER_REQUESTED:
+        print(json.dumps({"event": "generation_failover_off", "reason": FAILOVER_REASON,
+                          "action": "the primary provider keeps serving without failover"}),
+              file=sys.stderr, flush=True)
+
+
+def failover_status() -> dict:
+    """Failover facts for /health: never keys or bodies."""
+    return {"enabled": FAILOVER is not None,
+            "provider": FAILOVER.provider if FAILOVER is not None else None,
+            "reason": "" if FAILOVER is not None else FAILOVER_REASON,
+            "ignored": list(IGNORED_PROVIDERS)}
 
 
 EMBED_BATCH_SIZE = int(os.getenv("EMBED_BATCH_SIZE", "64"))
@@ -420,17 +548,21 @@ def _recv_exact(sock, n: int, should_abort, deadline: float, poll_seconds: float
 def generate_via_openai(messages: list, max_tokens: int, temperature, should_abort=None, poll_seconds: float = 0.1,
                         require_complete=False, response_schema=None, response_validator=None,
                         deadline_seconds=None, deadline_at=None, request_key=None, attempt_report=None,
-                        exempt_attempt=None) -> tuple:
+                        exempt_attempt=None, target=None) -> tuple:
+    # target: None for the primary provider (CHUTES_CONFIG, HOSTED_LEDGER), or the
+    # HostedTarget of the failover provider (its own settings and ledger).
     # exempt_attempt: for a post-dispatch retry only, the request's own stalled first attempt,
     # passed to the ledger's begin() (which accepts it only for that request's retry key).
     # attempt_report (optional dict) receives what this call did, for the caller's retry rule:
     # 'attempt' once reserved, 'sent' once the marker committed, 'cause' (the original
     # exception), 'terminal_write' if a terminal write was in progress, 'released' once local
     # ownership ended normally.
-    if not CHUTES_CONFIG.enabled:
+    config = CHUTES_CONFIG if target is None else target.config
+    ledger = HOSTED_LEDGER if target is None else target.ledger
+    if not config.enabled:
         raise HostedProviderError("Chutes generation is disabled; no alternate connector")
     try:
-        if HOSTED_LEDGER is None:
+        if ledger is None:
             raise HostedAdmissionBlocked("durable hosted accounting required")
         if not math.isfinite(GEN_OPENAI_TIMEOUT) or GEN_OPENAI_TIMEOUT <= 0:
             raise HostedProviderError("positive finite hosted deadline required")
@@ -448,7 +580,7 @@ def generate_via_openai(messages: list, max_tokens: int, temperature, should_abo
             raise HostedProviderError("invalid request deadline")
         return _generate_via_openai(messages, max_tokens, temperature, should_abort, poll_seconds,
                                    require_complete, response_schema, response_validator, deadline_seconds,
-                                   deadline_at, request_key, attempt_report, exempt_attempt)
+                                   deadline_at, request_key, attempt_report, exempt_attempt, target)
     except DeadlineExhaustedBeforeDispatch:
         raise
     except GenerationCanceled:
@@ -466,8 +598,14 @@ def generate_via_openai(messages: list, max_tokens: int, temperature, should_abo
 def _generate_via_openai(messages: list, max_tokens: int, temperature, should_abort=None, poll_seconds: float = 0.1,
                          require_complete=False, response_schema=None, response_validator=None,
                          deadline_seconds=None, deadline_at=None, request_key=None, attempt_report=None,
-                         exempt_attempt=None) -> tuple:
+                         exempt_attempt=None, target=None) -> tuple:
     report = {} if attempt_report is None else attempt_report
+    if target is None:
+        config, ledger, base_url = CHUTES_CONFIG, HOSTED_LEDGER, GEN_OPENAI_URL
+        in_flight, in_flight_lock = _HOSTED_IN_FLIGHT, _HOSTED_IN_FLIGHT_LOCK
+    else:
+        config, ledger, base_url = target.config, target.ledger, target.base_url
+        in_flight, in_flight_lock = target.in_flight, target.lock
 
 
 
@@ -482,12 +620,12 @@ def _generate_via_openai(messages: list, max_tokens: int, temperature, should_ab
         "temperature": float(temperature) if temperature is not None else 0.0,
     }
     request_headers = {"Content-Type": "application/json", "Connection": "close"}
-    if CHUTES_CONFIG.enabled:
-        payload, auth_headers = CHUTES_CONFIG.request(messages, max_tokens, temperature,
+    if config.enabled:
+        payload, auth_headers = config.request(messages, max_tokens, temperature,
             response_schema=response_schema, require_complete=require_complete)
         request_headers.update(auth_headers)
     body = json.dumps(payload).encode("utf-8")
-    url = urllib.parse.urlsplit(chat_completions_url(GEN_OPENAI_URL))
+    url = urllib.parse.urlsplit(chat_completions_url(base_url))
     conn_cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
     budget = GEN_OPENAI_TIMEOUT if deadline_seconds is None else min(GEN_OPENAI_TIMEOUT, deadline_seconds)
     now = time.monotonic()
@@ -514,28 +652,28 @@ def _generate_via_openai(messages: list, max_tokens: int, temperature, should_ab
         except TimeoutError:
             raise DeadlineExhaustedBeforeDispatch("deadline budget spent before dispatch; not sent") from None
         path = url.path + (("?" + url.query) if url.query else "")
-        if CHUTES_CONFIG.enabled:
+        if config.enabled:
             observe(trace, 'update', stage='ledger_begin')
             # A caller-supplied request key is bound to the exact provider body: the same key
             # is never dispatched twice, and reuse with a different body is refused.
             if request_key is None:
-                attempt = HOSTED_LEDGER.begin()
+                attempt = ledger.begin()
             elif exempt_attempt is None:
-                attempt = HOSTED_LEDGER.begin(request_key, hashlib.sha256(body).hexdigest())
+                attempt = ledger.begin(request_key, hashlib.sha256(body).hexdigest())
             else:
-                attempt = HOSTED_LEDGER.begin(request_key, hashlib.sha256(body).hexdigest(),
+                attempt = ledger.begin(request_key, hashlib.sha256(body).hexdigest(),
                                               exempt_attempt=exempt_attempt)
             report['attempt'] = attempt
             observe(trace, 'attempt', attempt)
-            with _HOSTED_IN_FLIGHT_LOCK:
-                _HOSTED_IN_FLIGHT.add(attempt)
+            with in_flight_lock:
+                in_flight.add(attempt)
                                                                              
                                                                           
                                                                           
             _raise_if_abort_or_timeout(should_abort, deadline)
             # Committed before the first request byte; if this fails nothing is sent and the
             # reserved row stays pending (counted, never treated as resolved).
-            HOSTED_LEDGER.mark_sent(attempt)
+            ledger.mark_sent(attempt)
             report['sent'] = True
             # The marker commit can wait on locks and disk: cancellation or the deadline may
             # have arrived meanwhile. Re-check immediately before sending. A refusal here
@@ -630,7 +768,7 @@ def _generate_via_openai(messages: list, max_tokens: int, temperature, should_ab
         observe(trace, 'update', body_complete=True, stage='http_status')
         if status != 200:
             report['http_status'] = status   # the caller's retry rule reads it (5xx: one retry)
-            if CHUTES_CONFIG.enabled:
+            if config.enabled:
                 if 400 <= status < 600 and status != 408:
                     # Complete 4xx or 5xx response: the provider refused the request or failed
                     # on its side (owner decision 2026-11-06: a 5xx is a definite server
@@ -640,7 +778,7 @@ def _generate_via_openai(messages: list, max_tokens: int, temperature, should_ab
                     # connection or an incomplete response stays pending (may still be running).
                     observe(trace, 'update', stage='ledger_complete', outcome='provider_rejected')
                     terminal_write_pending = True
-                    HOSTED_LEDGER.complete(attempt, "provider_rejected", http_status=status)
+                    ledger.complete(attempt, "provider_rejected", http_status=status)
                     terminal_write_pending = False
                     observe(trace, 'update', ledger='complete')
                 raise HostedProviderError("hosted rate limited" if status == 429 else "hosted HTTP failure")
@@ -649,10 +787,10 @@ def _generate_via_openai(messages: list, max_tokens: int, temperature, should_ab
         out = json.loads(raw.decode("utf-8"))
         observe(trace, 'envelope', out)
         observe(trace, 'update', stage='final_validation')
-        if CHUTES_CONFIG.enabled:
+        if config.enabled:
             reported = provider_terminal_usage(out)
             try:
-                result = completed_hosted_text(out, CHUTES_CONFIG.model)
+                result = completed_hosted_text(out, config.request_model)
                 if response_schema is not None:
                     try:
                         if response_validator(json.loads(result[0])) is False:
@@ -664,13 +802,13 @@ def _generate_via_openai(messages: list, max_tokens: int, temperature, should_ab
                 if reported is not None:
                     observe(trace, 'update', stage='ledger_complete', outcome='completed_unaccepted')
                     terminal_write_pending = True
-                    HOSTED_LEDGER.complete(attempt, "provider_completed_unaccepted", http_status=200, usage=reported)
+                    ledger.complete(attempt, "provider_completed_unaccepted", http_status=200, usage=reported)
                     terminal_write_pending = False
                     observe(trace, 'update', ledger='complete')
                 raise
             observe(trace, 'update', stage='ledger_complete')
             terminal_write_pending = True
-            HOSTED_LEDGER.complete(attempt, http_status=200, usage=reported)
+            ledger.complete(attempt, http_status=200, usage=reported)
             terminal_write_pending = False
             observe(trace, 'update', ledger='complete', outcome='accepted', stage='return')
             return result
@@ -694,11 +832,11 @@ def _generate_via_openai(messages: list, max_tokens: int, temperature, should_ab
         finally:
             if attempt is not None:
                 try:
-                    HOSTED_LEDGER.finish_local(attempt)
+                    ledger.finish_local(attempt)
                     report['released'] = True
                 finally:
-                    with _HOSTED_IN_FLIGHT_LOCK:
-                        _HOSTED_IN_FLIGHT.discard(attempt)
+                    with in_flight_lock:
+                        in_flight.discard(attempt)
     text = str(((out.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
     usage = out.get("usage") or {}
     return text.strip(), int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)
@@ -768,6 +906,59 @@ class _RetryBudget:
         return True
 
 
+def _failover_allowed(budget, exc, kind, to_provider) -> bool:
+    """True when this request may move to the failover provider: at most once per request (it
+    takes the request's one post-dispatch retry) and only while enough budget remains."""
+    if budget.post_dispatch >= 1 or budget._aborted():
+        return False
+    floor = RETRY_PRE_DISPATCH_MIN_SECONDS if kind == "pre_dispatch" else RETRY_POST_DISPATCH_MIN_SECONDS
+    if not _deadline_remaining(budget.deadline) >= floor:
+        return False
+    budget.post_dispatch += 1
+    budget.retries += 1
+    # No keys, bodies or messages: the exception class only.
+    print(json.dumps({"event": "generation_failover", "kind": kind, "provider": CHUTES_CONFIG.provider,
+                      "failover_provider": to_provider, "reason": type(exc).__name__}), flush=True)
+    return True
+
+
+def _failover_trigger(exc, report):
+    """Why a primary failure may move to the failover provider, or None.
+
+    pre_dispatch: nothing was sent (connect failure, every slot busy, admission blocked by
+    carried unknowns); post_dispatch: sent, then stalled past the attempt timeout or dropped;
+    provider_5xx / provider_429: a complete server failure or rate limit, recorded terminal.
+    A duplicate request key, a rejected or malformed answer, or another 4xx never moves."""
+    if isinstance(exc, HostedRequestKeyConflict):
+        return None
+    if "attempt" not in report and isinstance(exc, (HostedConnectFailed, HostedAdmissionBlocked)):
+        return "pre_dispatch"
+    if _post_dispatch_failure(exc, report):
+        return "post_dispatch"
+    if _provider_server_error(exc, report):
+        return "provider_5xx"
+    if (bool(report.get("sent")) and report.get("released") is True and not report.get("terminal_write")
+            and report.get("http_status") == 429 and isinstance(exc, HostedProviderError)):
+        return "provider_429"
+    return None
+
+
+def primary_admits() -> bool:
+    """The primary provider can take a new attempt now (never raises)."""
+    try:
+        return HOSTED_LEDGER is not None and hosted_available()
+    except Exception:
+        return False
+
+
+def failover_admits() -> bool:
+    """Failover is on and its provider can take a new attempt now (never raises)."""
+    try:
+        return FAILOVER is not None and FAILOVER.available()
+    except Exception:
+        return False
+
+
 def _pre_dispatch_failure(exc, report) -> bool:
     # Nothing was reserved: a connect failure, or every slot busy (a refusal that reserved nothing).
     return "attempt" not in report and isinstance(exc, (HostedConnectFailed, HostedSlotsBusy))
@@ -804,22 +995,46 @@ def _provider_server_error(exc, report) -> bool:
 def generate_with_retries(messages: list, max_tokens: int, temperature, *, budget: _RetryBudget,
                           deadline_at=None, request_key=None, **kwargs) -> tuple:
     """generate_via_openai under the request's retry budget. The first attempt runs exactly as a
-    direct call (same deadline arguments); later attempts are capped by the hard deadline."""
+    direct call (same deadline arguments); later attempts are capped by the hard deadline.
+
+    With failover on, the request's one later attempt goes to the failover provider (see
+    _failover_trigger) and gets the rest of the request budget; a primary that cannot admit
+    at all sends the request straight there. Without failover nothing here changes."""
     key = request_key
     first = True
     dispatched_failure = None
     # The stalled first attempt, once a post-dispatch retry follows: it stays pending, but the
     # retry's own admission does not count it (one row, that retry key only; see the ledger).
     exempt = {}
+    target = None  # None: the primary provider; FAILOVER once the request moved
+    failover = FAILOVER
+    if failover is not None and kwargs.get("response_schema") is not None and failover.config.schema_mode != "json_schema":
+        failover = None  # a structured request needs the schema capability on both providers
+    retry_key = None if key is None else key + RETRY_KEY_SUFFIX
+    if retry_key is not None and not _REQUEST_KEY_RE.fullmatch(retry_key):
+        failover = None  # the moved attempt needs its own key
+    if failover is not None and not primary_admits():
+        blocked = HostedAdmissionBlocked("hosted admission unavailable")
+        if failover_admits() and _failover_allowed(budget, blocked, "pre_dispatch", failover.provider):
+            target, key, first = failover, retry_key, False
     while True:
         report = {}
         try:
+            # The failover attempt is the request's last: it gets the rest of the budget.
+            moved = {} if target is None else {"target": target}
             return generate_via_openai(messages, max_tokens, temperature,
-                                       deadline_seconds=GEN_ATTEMPT_TIMEOUT,
+                                       deadline_seconds=GEN_ATTEMPT_TIMEOUT if target is None else None,
                                        deadline_at=deadline_at if first else budget.deadline,
-                                       request_key=key, attempt_report=report, **exempt, **kwargs)
+                                       request_key=key, attempt_report=report, **moved, **exempt, **kwargs)
         except Exception as exc:
             first = False
+            if failover is not None and target is None:
+                kind = _failover_trigger(exc, report)
+                if kind is not None and _failover_allowed(budget, exc, kind, failover.provider):
+                    if "attempt" in report:
+                        dispatched_failure = exc
+                    target, key, exempt = failover, retry_key, {}
+                    continue
             if _pre_dispatch_failure(exc, report) and budget.pre(exc):
                 continue
             if _post_dispatch_failure(exc, report) and dispatched_failure is None:
@@ -925,6 +1140,26 @@ def generation_readiness() -> tuple:
     """
     if not CHUTES_CONFIG.enabled:
         return False, "generation disabled"
+    ready, reason = _primary_readiness()
+    if not ready and _failover_ready():
+        # The primary cannot serve now; requests go to the failover provider.
+        return True, "primary unavailable (%s); failover serving" % reason
+    return ready, reason
+
+
+def _failover_ready() -> bool:
+    if FAILOVER is None or not _attempt_timeout_valid():
+        return False
+    if not math.isfinite(GEN_OPENAI_TIMEOUT) or GEN_OPENAI_TIMEOUT <= 0:
+        return False
+    try:
+        FAILOVER.config.request([{"role": "user", "content": ""}], 1, 0)
+        return FAILOVER.available()
+    except Exception:
+        return False
+
+
+def _primary_readiness() -> tuple:
     if HOSTED_LEDGER is None:
         return False, HOSTED_LEDGER_ERROR or "hosted ledger not configured"
     if not math.isfinite(GEN_OPENAI_TIMEOUT) or GEN_OPENAI_TIMEOUT <= 0 or not _attempt_timeout_valid():
@@ -970,6 +1205,8 @@ class Handler(BaseHTTPRequestHandler):
                 "rerank_model": RERANK_MODEL,
                 "gen_model": GEN_OPENAI_MODEL if GEN_OPENAI_URL else GEN_MODEL,
                 "gen_backend": "chutes" if CHUTES_CONFIG.enabled else "disabled",
+                "gen_provider": CHUTES_CONFIG.provider if CHUTES_CONFIG.enabled else None,
+                "gen_failover": failover_status(),
                 "device": DEVICE,
                 "generation_limits": {
                     "max_inflight": stats.max_inflight,
@@ -986,7 +1223,9 @@ class Handler(BaseHTTPRequestHandler):
                 "status": "ok" if ready else "unavailable",
                 "reason": reason,
                 "connector": "chutes",
+                "provider": CHUTES_CONFIG.provider if CHUTES_CONFIG.enabled else None,
                 "model": CHUTES_CONFIG.model if CHUTES_CONFIG.enabled else None,
+                "failover": failover_status(),
                 "hosted_deadline_seconds": GEN_OPENAI_TIMEOUT,
             })
             return
@@ -1075,15 +1314,21 @@ class Handler(BaseHTTPRequestHandler):
         budget = _RetryBudget(request_deadline, lambda: client_should_abort(self))
         if CHUTES_CONFIG.enabled:
             try:
-
-                if HOSTED_LEDGER is None:
-                    raise HostedAdmissionBlocked("hosted admission unavailable")
-                # Every slot busy reserved nothing and may clear soon (bounded pre-dispatch
-                # retry); any other hold refuses at once.
-                while not hosted_available():
-                    if not (HOSTED_LEDGER.busy() and budget.pre(HostedSlotsBusy("hosted active owner present"))):
+                try:
+                    if HOSTED_LEDGER is None:
                         raise HostedAdmissionBlocked("hosted admission unavailable")
-                CHUTES_CONFIG.request([{"role": "user", "content": ""}], 1, 0)
+                    # Every slot busy reserved nothing and may clear soon (bounded pre-dispatch
+                    # retry); any other hold refuses at once. With failover on and able to
+                    # admit, the request goes there instead of waiting or being refused.
+                    while not hosted_available():
+                        if failover_admits():
+                            break
+                        if not (HOSTED_LEDGER.busy() and budget.pre(HostedSlotsBusy("hosted active owner present"))):
+                            raise HostedAdmissionBlocked("hosted admission unavailable")
+                    CHUTES_CONFIG.request([{"role": "user", "content": ""}], 1, 0)
+                except Exception:
+                    if not failover_admits():
+                        raise
                 if not math.isfinite(GEN_OPENAI_TIMEOUT) or GEN_OPENAI_TIMEOUT <= 0 or not _attempt_timeout_valid():
                     raise HostedAdmissionBlocked("hosted deadline unavailable")
             except Exception:

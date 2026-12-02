@@ -30,7 +30,7 @@ MINER_EMBEDDING_MODELS=bge-small-en-v1.5
 GENERATION_ENABLED=false
 ```
 
-Use `deploy/compose/gpu.yml` and `VLLM_IMAGE` on a GPU host. With generation, give the new instance its own Chutes key and key directory. Its Compose project creates a separate `chutes-state` volume and the sidecar initializes the ledger on first start ([SETUP.md, step 6](../SETUP.md#6-optional-generation-with-chutes)); never reuse the old ledger. Do not set `VALIDATOR_HOTKEY_SS58` or `APPLICATION_PROBER_HOTKEY_SS58`: they were removed, and the miner refuses to start when either reaches its environment. The angle-bracket values are placeholders.
+Use `deploy/compose/gpu.yml` and `VLLM_IMAGE` on a GPU host. With generation, give the new instance its own provider keys and key directories. Its Compose project creates a separate `chutes-state` volume and the sidecar initializes the ledgers on first start ([SETUP.md, step 6](../SETUP.md#6-optional-hosted-generation)); never reuse the old ledgers. Do not set `VALIDATOR_HOTKEY_SS58` or `APPLICATION_PROBER_HOTKEY_SS58`: they were removed, and the miner refuses to start when either reaches its environment. The angle-bracket values are placeholders.
 
 Use a project name that has never been used for another instance. The standard Compose file has no explicit shared volume names, so a new project creates separate `qdrant-data`, `miner-data`, `miner-certs`, `vllm-cache` and `inference-model-cache` volumes. Check any deployment overrides for `external: true`, fixed `name:` values or host bind mounts that could accidentally reconnect old data. A fresh project name is not sufficient if an override explicitly shares a volume.
 
