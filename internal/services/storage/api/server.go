@@ -256,7 +256,14 @@ func (s *Server) collectionInfo(w http.ResponseWriter, r *http.Request) {
 	dbID := r.PathValue("db_id")
 	info, err := s.client.GetCollectionInfo(r.Context(), dbID)
 	if err != nil {
-		writeError(w, http.StatusNotFound, err)
+		// 404 means the database is gone, and the Recall API acts on it: it stops using
+		// this copy. Answer it only when the backend confirmed the database is absent;
+		// a backend that cannot be reached (restarting, overloaded) is a temporary 503.
+		if errors.Is(err, vector.ErrCollectionNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"db_id": dbID, "error": "db not found"})
+			return
+		}
+		writeError(w, http.StatusServiceUnavailable, err)
 		return
 	}
 	count, err := s.client.GetCollectionStats(r.Context(), dbID)

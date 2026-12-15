@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
@@ -121,6 +122,9 @@ func (c *Client) GetCollectionInfo(ctx context.Context, collectionName string) (
 
 	var dimension int
 	err = pool.QueryRow(ctx, fmt.Sprintf(`SELECT dimension FROM %s WHERE collection_name = $1`, quoteIdent(collectionsTable)), collectionName).Scan(&dimension)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return vector.CollectionInfo{}, vector.CollectionNotFound(collectionName)
+	}
 	if err != nil {
 		return vector.CollectionInfo{}, err
 	}

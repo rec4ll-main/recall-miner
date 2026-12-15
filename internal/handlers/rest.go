@@ -156,7 +156,9 @@ func (h *Handlers) DBInfo(w http.ResponseWriter, r *http.Request) {
 	var result map[string]any
 	_, err := h.dbRequest(r.Context(), http.MethodGet, dbID, "", "/db/"+dbID, nil, &result)
 	if err != nil {
-		httpx.WriteError(w, httpx.ErrorStatus(err, http.StatusNotFound), err)
+		// Pass on the storage service's own status (404 only when it confirmed the database
+		// is gone); failing to reach it at all is a temporary 502, never a 404.
+		httpx.WriteError(w, httpx.ErrorStatus(err, http.StatusBadGateway), err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, result)
