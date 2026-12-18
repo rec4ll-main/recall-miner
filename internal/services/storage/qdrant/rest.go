@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -29,6 +30,17 @@ type Client struct {
 	baseURL string
 	apiKey  string
 	http    *http.Client
+
+	// ensured memoizes collections this process has already created or
+	// verified (name -> vector dimension), including their payload indexes,
+	// so the hot paths stop re-checking them on every call. An entry is
+	// dropped whenever Qdrant answers 404 for that collection, so a wiped or
+	// restored Qdrant is re-ensured on the next use.
+	ensured sync.Map
+	// registryReady memoizes ensureRegistryCollection (collection plus its
+	// collection_name index). Cleared together with the registry's ensured
+	// entry on a 404.
+	registryReady atomic.Bool
 
 	stagingMu    sync.Mutex
 	stagingOwn   map[string]struct{}      // collections with an in-process staged restore writer
@@ -178,6 +190,17 @@ func (c *Client) CreateCollection(ctx context.Context, collectionName string, di
 }
 
 func (c *Client) ensureVectorCollection(ctx context.Context, collectionName string, dimension int) error {
+	if known, ok := c.ensured.Load(collectionName); ok && known.(int) == dimension {
+		return nil
+	}
+	if err := c.ensureVectorCollectionUncached(ctx, collectionName, dimension); err != nil {
+		return err
+	}
+	c.ensured.Store(collectionName, dimension)
+	return nil
+}
+
+func (c *Client) ensureVectorCollectionUncached(ctx context.Context, collectionName string, dimension int) error {
 	if exists, err := c.existingVectorCollection(ctx, collectionName, dimension, false); err != nil {
 		return err
 	} else if exists {
@@ -289,14 +312,49 @@ func isAlreadyExists(err error) bool {
 }
 
 func (c *Client) ensureRegistryCollection(ctx context.Context) error {
+	if c.registryReady.Load() {
+		return nil
+	}
 	if err := c.ensureVectorCollection(ctx, registryCollection, 1); err != nil {
 		return err
 	}
 	if err := c.ensurePayloadIndex(ctx, registryCollection, "collection_name", false); err != nil {
 		return err
 	}
+	c.registryReady.Store(true)
 	return nil
+}
 
+// forgetCollection drops the ensure memo for a collection Qdrant reported
+// missing, so the next call that needs it creates or verifies it again. A
+// missing registry means the store was wiped or restored, so every memo
+// entry is dropped.
+func (c *Client) forgetCollection(collectionName string) {
+	if collectionName == "" {
+		return
+	}
+	if collectionName == registryCollection {
+		c.registryReady.Store(false)
+		c.ensured.Range(func(key, _ any) bool {
+			c.ensured.Delete(key)
+			return true
+		})
+		return
+	}
+	c.ensured.Delete(collectionName)
+}
+
+// collectionFromRequestPath returns the collection a Qdrant REST path
+// addresses ("/collections/<name>[/...][?...]"), or "" for other paths.
+func collectionFromRequestPath(path string) string {
+	rest, ok := strings.CutPrefix(path, "/collections/")
+	if !ok {
+		return ""
+	}
+	if i := strings.IndexAny(rest, "/?"); i >= 0 {
+		rest = rest[:i]
+	}
+	return rest
 }
 
 func (c *Client) DropCollection(ctx context.Context, collectionName string) error {
@@ -408,16 +466,9 @@ func (c *Client) InsertVector(ctx context.Context, collectionName string, value 
 }
 
 func (c *Client) RestoreVector(ctx context.Context, collectionName, embedID string, value []float64, metadata map[string]any) error {
-	recoverErr := c.RecoverStaging(ctx, collectionName)
-	entry, err := c.registryEntry(ctx, collectionName)
+	entry, err := c.resolveForWrite(ctx, collectionName)
 	if err != nil {
-		if recoverErr != nil {
-			return recoverErr
-		}
 		return err
-	}
-	if recoverErr != nil && !c.selectedGenerationReadable(ctx, collectionName, stagingTenant(collectionName)) {
-		return recoverErr
 	}
 	live := entry.liveTenant()
 	physicalID := pointIDForTenant(live, embedID)
@@ -545,8 +596,26 @@ func (c *Client) Search(ctx context.Context, collectionName string, value []floa
 // A recovery error (for example a failing compaction or cleanup step) only
 // fails the read when the selected generation cannot be validated.
 func (c *Client) resolveForRead(ctx context.Context, collectionName string) (registryEntry, func(), error) {
-	recoverErr := c.RecoverStaging(ctx, collectionName)
+	// Fast path: read the registry entry and the staging marker in one
+	// request under the selection read lock. With no marker there is nothing
+	// to recover, so the entry is used as is (the same entry the slow path
+	// would read under this lock). Any marker, or a failed lookup, takes the
+	// full recovery path below unchanged.
 	mu := c.selectLockFor(collectionName)
+	mu.RLock()
+	if entry, entryErr, hasMark, err := c.registryEntryAndMark(ctx, collectionName); err == nil && !hasMark {
+		if entryErr != nil {
+			mu.RUnlock()
+			return registryEntry{}, nil, entryErr
+		}
+		if c.testAfterReadResolve != nil {
+			c.testAfterReadResolve()
+		}
+		return entry, mu.RUnlock, nil
+	}
+	mu.RUnlock()
+
+	recoverErr := c.RecoverStaging(ctx, collectionName)
 	mu.RLock()
 	entry, err := c.registryEntry(ctx, collectionName)
 	if err != nil {
@@ -566,22 +635,94 @@ func (c *Client) resolveForRead(ctx context.Context, collectionName string) (reg
 	return entry, mu.RUnlock, nil
 }
 
-func (c *Client) registryEntry(ctx context.Context, collectionName string) (registryEntry, error) {
-	if err := c.ensureRegistryCollection(ctx); err != nil {
+// resolveForWrite resolves the live registry entry for a write. With no
+// staging marker (the common case) it is one registry request; otherwise it
+// runs staging recovery first, exactly as before.
+func (c *Client) resolveForWrite(ctx context.Context, collectionName string) (registryEntry, error) {
+	if entry, entryErr, hasMark, err := c.registryEntryAndMark(ctx, collectionName); err == nil && !hasMark {
+		return entry, entryErr
+	}
+	recoverErr := c.RecoverStaging(ctx, collectionName)
+	entry, err := c.registryEntry(ctx, collectionName)
+	if err != nil {
+		if recoverErr != nil {
+			return registryEntry{}, recoverErr
+		}
 		return registryEntry{}, err
 	}
-	var response pointsResponse
-	if err := c.do(ctx, http.MethodPost, "/collections/"+registryCollection+"/points", map[string]any{
-		"ids":          []string{deterministicUUID(collectionName)},
-		"with_payload": true,
-		"with_vector":  false,
-	}, &response); err != nil {
+	if recoverErr != nil && !c.selectedGenerationReadable(ctx, collectionName, stagingTenant(collectionName)) {
+		return registryEntry{}, recoverErr
+	}
+	return entry, nil
+}
+
+// getRegistryPoints reads registry points by id. If Qdrant reports the
+// registry collection missing (wiped or restored store), the ensure memo has
+// already been dropped by do; the registry is ensured again and the read
+// retried once.
+func (c *Client) getRegistryPoints(ctx context.Context, ids []string) (pointsResponse, error) {
+	read := func() (pointsResponse, error) {
+		if err := c.ensureRegistryCollection(ctx); err != nil {
+			return pointsResponse{}, err
+		}
+		var response pointsResponse
+		err := c.do(ctx, http.MethodPost, "/collections/"+registryCollection+"/points", map[string]any{
+			"ids":          ids,
+			"with_payload": true,
+			"with_vector":  false,
+		}, &response)
+		return response, err
+	}
+	response, err := read()
+	if isHTTPStatus(err, http.StatusNotFound) {
+		response, err = read()
+	}
+	return response, err
+}
+
+func (c *Client) registryEntry(ctx context.Context, collectionName string) (registryEntry, error) {
+	response, err := c.getRegistryPoints(ctx, []string{deterministicUUID(collectionName)})
+	if err != nil {
 		return registryEntry{}, err
 	}
 	if len(response.Result) == 0 {
 		return registryEntry{}, vector.CollectionNotFound(collectionName)
 	}
-	payload := response.Result[0].Payload
+	return parseRegistryEntry(collectionName, response.Result[0].Payload)
+}
+
+// registryEntryAndMark reads a database's registry entry and its staging
+// marker in a single request. err is a transport/backend failure; entryErr
+// is what registryEntry would have returned for the entry (not found or
+// invalid); hasMark reports a valid staging marker (same rule as
+// loadStagingMark).
+func (c *Client) registryEntryAndMark(ctx context.Context, collectionName string) (entry registryEntry, entryErr error, hasMark bool, err error) {
+	entryID := deterministicUUID(collectionName)
+	markID := stagingRegistryID(collectionName)
+	response, err := c.getRegistryPoints(ctx, []string{entryID, markID})
+	if err != nil {
+		return registryEntry{}, nil, false, err
+	}
+	var entryPayload map[string]any
+	foundEntry := false
+	for _, point := range response.Result {
+		switch id := fmt.Sprint(point.ID); {
+		case strings.EqualFold(id, entryID):
+			entryPayload, foundEntry = point.Payload, true
+		case strings.EqualFold(id, markID):
+			if _, ok := parseStagingMark(point.Payload); ok {
+				hasMark = true
+			}
+		}
+	}
+	if !foundEntry {
+		return registryEntry{}, vector.CollectionNotFound(collectionName), hasMark, nil
+	}
+	entry, entryErr = parseRegistryEntry(collectionName, entryPayload)
+	return entry, entryErr, hasMark, nil
+}
+
+func parseRegistryEntry(collectionName string, payload map[string]any) (registryEntry, error) {
 	entry := registryEntry{CollectionName: collectionName}
 	entry.PhysicalCollection, _ = payload["physical_collection"].(string)
 	entry.ActiveTenant, _ = payload[activeTenantKey].(string)
@@ -676,6 +817,9 @@ func (c *Client) do(ctx context.Context, method, path string, payload any, targe
 
 	decoder := json.NewDecoder(response.Body)
 	decoder.UseNumber()
+	if response.StatusCode == http.StatusNotFound {
+		c.forgetCollection(collectionFromRequestPath(path))
+	}
 	if response.StatusCode >= 300 {
 		var errorBody errorResponse
 		_ = decoder.Decode(&errorBody)

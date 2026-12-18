@@ -481,7 +481,13 @@ func (c *Client) loadStagingMark(ctx context.Context, collectionName string) (st
 	if len(response.Result) == 0 {
 		return stagingMark{}, false, nil
 	}
-	payload := response.Result[0].Payload
+	mark, ok := parseStagingMark(response.Result[0].Payload)
+	return mark, ok, nil
+}
+
+// parseStagingMark decodes a staging marker payload; ok is false for an
+// incomplete marker, which callers treat as no marker.
+func parseStagingMark(payload map[string]any) (stagingMark, bool) {
 	mark := stagingMark{}
 	mark.Physical, _ = payload[stagingPhysicalKey].(string)
 	mark.Status, _ = payload[stagingStatusKey].(string)
@@ -492,9 +498,9 @@ func (c *Client) loadStagingMark(ctx context.Context, collectionName string) (st
 		mark.Expected = expected
 	}
 	if mark.Physical == "" || mark.Status == "" || mark.Dimension <= 0 {
-		return stagingMark{}, false, nil
+		return stagingMark{}, false
 	}
-	return mark, true, nil
+	return mark, true
 }
 
 func (c *Client) dropOrphanStagingTenants(ctx context.Context, collectionName string) error {
