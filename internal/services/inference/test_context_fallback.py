@@ -27,8 +27,8 @@ class ContextFallback(unittest.TestCase):
         import io
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            shown = service._select_contexts("What routing label belongs to item item-2?", ctxs(9))
-            service._select_contexts("q", ctxs(9))
+            shown = service._select_contexts("What routing label belongs to item item-2?", ctxs(service.GEN_MAX_CONTEXTS + 5))
+            service._select_contexts("q", ctxs(service.GEN_MAX_CONTEXTS + 5))
         self.assertEqual([i for i, _ in shown], list(range(service.GEN_MAX_CONTEXTS)))
         self.assertTrue(service._RERANK_UNAVAILABLE)
         events = [json.loads(l) for l in out.getvalue().splitlines() if "reranker_unavailable" in l]
@@ -41,7 +41,7 @@ class ContextFallback(unittest.TestCase):
         orig = service._rerank_scorer
         service._rerank_scorer = lambda q, t: called.append(1) or [0.0] * len(t)
         try:
-            service._select_contexts("q", ctxs(9))
+            service._select_contexts("q", ctxs(service.GEN_MAX_CONTEXTS + 5))
         finally:
             service._rerank_scorer = orig
         self.assertEqual(called, [])
@@ -50,10 +50,11 @@ class ContextFallback(unittest.TestCase):
         orig = service._rerank_scorer
         service._rerank_scorer = lambda q, t: [float(i) for i in range(len(t))]  # last scores highest
         try:
-            shown = service._select_contexts("q", ctxs(6))
+            n = service.GEN_MAX_CONTEXTS + 2
+            shown = service._select_contexts("q", ctxs(n))
         finally:
             service._rerank_scorer = orig
-        self.assertEqual([i for i, _ in shown], [5, 4, 3, 2])
+        self.assertEqual([i for i, _ in shown], list(range(n - 1, 1, -1)))
 
     def test_within_limit_never_reranks(self):
         shown = service._select_contexts("q", ctxs(3))

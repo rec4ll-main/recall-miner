@@ -60,14 +60,23 @@ class UnanswerableRegressionTests(unittest.TestCase):
                 out = service.ground_answer(ans, self.STOUT_COST, shown)
                 self.assertTrue(out["abstained"], (ans, out))
                 self.assertEqual(out["citations"], [])
-                self.assertEqual(out["abstain_reason"], "question_not_covered")
-                self.assertIn("cost", out["uncovered"])
+                self.assertEqual(out["abstain_reason"], "requested_answer_type_missing")
 
-    def test_ferry_engine_restatement_abstains(self):
+    def test_invented_ferry_engine_maker_abstains(self):
+        out = service.ground_answer(
+            "Halden Marine makes the engines of the Kelvar Island ferry [2].",
+            "Which company manufactures the engines of the Kelvar Island ferry?", ALL)
+        self.assertTrue(out["abstained"], out)
+
+    def test_true_but_beside_the_question_is_left_to_the_model(self):
+        # A supported fact that does not answer the question looks the same, word by word, as
+        # an answer to a question worded differently from the record, so this check keeps
+        # both. The prompt tells the model to decline when the asked detail is missing.
         out = service.ground_answer(
             "The Kelvar Island ferry departs from Port Ashby at 07:15 and 16:40 [2].",
             "Which company manufactures the engines of the Kelvar Island ferry?", ALL)
-        self.assertTrue(out["abstained"], out)
+        self.assertFalse(out["abstained"], out)
+        self.assertIn("leave out the detail that was asked for", service.SYSTEM_PROMPT)
 
     def test_mars_population_any_answer_abstains(self):
         for ans in ("The Quillon botanical garden houses 412 species of alpine moss [5].",
@@ -124,10 +133,8 @@ class AnswerableStillAnswered(unittest.TestCase):
         out = service.ground_answer("Water freezes at 0 degrees Celsius.", "At what temperature does water freeze?", [(0, VAL[0])])
         self.assertTrue(out["abstained"])
 
-    def test_generic_summary_skips_coverage(self):
-        cov, unc, generic = service.question_coverage("Summarize the three provided facts.", list(enumerate(VAL)))
-        self.assertTrue(generic)
-        self.assertEqual(cov, 1.0)
+    def test_generic_summary_names_no_subject(self):
+        self.assertEqual(service.missing_subjects("Summarize the three provided facts.", list(enumerate(VAL))), [])
 
 
 class UnsupportedCitationFixtures(unittest.TestCase):

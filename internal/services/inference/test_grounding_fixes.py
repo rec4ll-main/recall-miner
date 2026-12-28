@@ -156,11 +156,10 @@ class RequestedPriceTests(unittest.TestCase):
                 if out["abstained"]:
                     self.assertEqual(out["citations"], [])
 
-    def test_missing_price_forces_zero_coverage(self):
-        coverage, uncovered, _ = service.question_coverage(
-            "How much does Bluefin Brewery's flagship stout cost?", [(0, STOUT)])
-        self.assertEqual(coverage, 0.0)
-        self.assertIn("cost", uncovered)
+    def test_missing_price_abstains(self):
+        out = service.ground_answer("Bluefin Brewery's flagship stout is a dark beer [1].",
+                                    "How much does Bluefin Brewery's flagship stout cost?", [(0, STOUT)])
+        self.assertTrue(out["abstained"], out)
 
 
 CAPITAL = {"id": "cap", "text": "The capital of Veldoria is Corvast, a port city on the Amber Coast."}

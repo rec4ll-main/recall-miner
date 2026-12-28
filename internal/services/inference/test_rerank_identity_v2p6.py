@@ -116,16 +116,17 @@ class RerankIdentity(unittest.TestCase):
 
     def test_generation_fallback_unchanged_by_identity(self):
         # The /generate context selector still uses the plain scorer path (no identity).
-        fake = Fake('cross-encoder/x', scores=(0.1, 0.9, 0.5, 0.2, 0.3))
+        n = service.GEN_MAX_CONTEXTS + 1  # one more than is shown: the lowest score is left out
+        fake = Fake('cross-encoder/x', scores=tuple(i / n for i in range(n)))
         service.reranker = fake
-        ctx = [{'id': str(i), 'text': 't%d' % i} for i in range(5)]
+        ctx = [{'id': str(i), 'text': 't%d' % i} for i in range(n)]
         old = service._RERANK_UNAVAILABLE
         try:
             service._RERANK_UNAVAILABLE = False
             shown = service._select_contexts('q', ctx)
         finally:
             service._RERANK_UNAVAILABLE = old
-        self.assertEqual([i for i, _ in shown], [1, 2, 4, 3])
+        self.assertEqual([i for i, _ in shown], list(range(n - 1, 0, -1)))
 
 
 if __name__ == '__main__':
