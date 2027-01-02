@@ -24,6 +24,10 @@ const (
 	registryCollection = "recall_vec_registry"
 	tenantPayloadKey   = "tenant_id"
 	embedPayloadKey    = "embed_id"
+
+	// idleConnTimeout closes an unused connection before Qdrant does (it drops one after
+	// 5 s), so a request is rarely sent on a connection the server is just closing.
+	idleConnTimeout = 3 * time.Second
 )
 
 type Client struct {
@@ -136,10 +140,12 @@ type errorResponse struct {
 }
 
 func NewClient(cfg config.Config) *Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.IdleConnTimeout = idleConnTimeout
 	return &Client{
 		baseURL: strings.TrimRight(cfg.QdrantURL, "/"),
 		apiKey:  cfg.QdrantAPIKey,
-		http:    &http.Client{Timeout: 60 * time.Second},
+		http:    &http.Client{Timeout: 60 * time.Second, Transport: transport},
 	}
 }
 
@@ -808,6 +814,12 @@ func (c *Client) do(ctx context.Context, method, path string, payload any, targe
 	if c.apiKey != "" {
 		request.Header.Set("api-key", c.apiKey)
 	}
+
+	// Every request here gives the same result when sent twice (lookups, upserts and
+	// deletes by id or filter, creating a collection or index). This key tells net/http so:
+	// it then repeats a POST or PUT, as it does a GET, when a kept-open connection turns out
+	// to be closed. An empty value is not sent to Qdrant.
+	request.Header["Idempotency-Key"] = []string{}
 
 	response, err := c.http.Do(request)
 	if err != nil {
